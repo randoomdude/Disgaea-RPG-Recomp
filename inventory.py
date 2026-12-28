@@ -1,6 +1,7 @@
 """Read the local Disgaea RPG catalog on LDPlayer. No changes to Android."""
 import argparse
 import base64
+import binascii
 import collections
 import csv
 import gzip
@@ -9,6 +10,7 @@ import json
 from pathlib import Path
 import subprocess
 import re
+import zlib
 from datetime import datetime, timezone
 
 PACKAGE = "com.disgaearpg.forwardworks"
@@ -26,12 +28,29 @@ class Player:
     def read(self, command):
         return subprocess.check_output(self.args + [f"cd {FILES} && {command}"], timeout=45).replace(b"\r", b"")
 
-    def read_file(self, name):
-        if not re.fullmatch(r"(assetBundleList\.txt|assetbundleManifest|assetbundle/gametext/gametext-(?:extend|update)-jp|assetbundle/masters/[a-z0-9_]+)", name):
+    def read_file(self, name, expected_size=None):
+        allowed = (r"assetBundleList\.txt|assetbundleManifest|"
+                   r"assetbundle/gametext/gametext-(?:extend|update)-jp|"
+                   r"assetbundle/masters/[a-z0-9_]+(?: [0-9]+)?")
+        if not re.fullmatch(allowed, name):
             raise ValueError(name)
+        name = "'" + name + "'"
+        if expected_size is not None and expected_size <= 256 * 1024:
+            block_data = self.read(f"sha256sum {name} && base64 {name} && echo END")
+            digest_line, _, body = block_data.partition(b"\n")
+            if body.endswith(b"END\n") and digest_line:
+                try:
+                    data = base64.b64decode(b"".join(body[:-4].split()), validate=True)
+                except binascii.Error:
+                    data = b""
+                if (len(data) == expected_size and digest_line.split()[0] ==
+                        hashlib.sha256(data).hexdigest().encode()):
+                    return data
         # ld.exe sometimes drops the end of large outputs. Check each block
         # and the complete file before trusting a single manifest entry.
         size = int(self.read(f"stat -c %s {name}"))
+        if expected_size is not None and size != expected_size:
+            raise RuntimeError("File size changed during inspection")
         digest = self.read(f"sha256sum {name}").split()[0].decode()
         block = 256 * 1024
         result = bytearray()
@@ -40,13 +59,17 @@ class Player:
                 raw = self.read(f"dd if={name} bs={block} skip={offset // block} count=1 2>/dev/null | base64; echo END")
                 encoded = b"".join(raw.split())
                 if encoded.endswith(b"END"):
-                    part = base64.b64decode(encoded[:-3], validate=True)
+                    try:
+                        part = base64.b64decode(encoded[:-3], validate=True)
+                    except binascii.Error:
+                        continue
                     if len(part) == min(block, size - offset):
                         result.extend(part)
                         break
             else:
                 raise RuntimeError(f"Incomplete catalog block at {offset}. Retry when downloads settle.")
-        if hashlib.sha256(result).hexdigest() != digest:
+        if hashlib.sha256(result).hexdigest() != digest or digest != self.read(
+                f"sha256sum {name}").split()[0].decode():
             raise RuntimeError("Catalog changed or was truncated. Run again.")
         return bytes(result)
 
@@ -55,7 +78,10 @@ class Player:
         for _ in range(5):
             raw = b"".join(self.read(command).split())
             if raw.endswith(b"END"):
-                listing = gzip.decompress(base64.b64decode(raw[:-3], validate=True))
+                try:
+                    listing = gzip.decompress(base64.b64decode(raw[:-3], validate=True))
+                except (binascii.Error, gzip.BadGzipFile, EOFError, zlib.error):
+                    continue
                 entries = {}
                 for line in listing.decode().splitlines():
                     size, name = line.split(" ", 1)
@@ -88,7 +114,38 @@ def reference_index(out, key):
     return index
 
 
+def snapshot_hashes(out):
+    return {name: hashlib.sha256((out / name).read_bytes()).hexdigest()
+            for name in ("catalog.gz", "cached.json", "timestamp.txt")}
+
+
+def validate_snapshot(out):
+    receipt = out / "snapshot.json"
+    if receipt.exists() and json.loads(receipt.read_text()) != snapshot_hashes(out):
+        raise RuntimeError("Mixed or interrupted inventory. Refresh with python inventory.py.")
+
+
+def capture(player, out):
+    data = player.read_file("assetBundleList.txt")
+    cached = player.cached()
+    if not cached:
+        raise RuntimeError("Cache is empty. Preserving the previous snapshot.")
+    digest = hashlib.sha256(data).hexdigest()
+    if player.read("sha256sum assetBundleList.txt").split()[0].decode() != digest:
+        raise RuntimeError("Catalog changed during inventory. Retry the capture.")
+    payload = {"catalog.gz": data, "cached.json": json.dumps(cached).encode(),
+               "timestamp.txt": datetime.now(timezone.utc).isoformat().encode()}
+    receipt = {name: hashlib.sha256(blob).hexdigest() for name, blob in payload.items()}
+    # Install the receipt first so a crash during any replacement fails closed.
+    for name, content in {"snapshot.json": json.dumps(receipt).encode(), **payload}.items():
+        path = out / name
+        temp = out / (name + ".tmp")
+        temp.write_bytes(content)
+        temp.replace(path)
+
+
 def report(out):
+    validate_snapshot(out)
     bundles = json.loads(gzip.decompress((out / "catalog.gz").read_bytes()))["bundles"]
     cached = json.loads((out / "cached.json").read_text())
     names = {b["name"] for b in bundles}
@@ -136,11 +193,7 @@ def main():
         references(out)
     if not args.offline:
         player = Player(args.ld, args.index)
-        data = player.read_file("assetBundleList.txt")
-        cached = player.cached()
-        (out / "catalog.gz").write_bytes(data)
-        (out / "cached.json").write_text(json.dumps(cached))
-        (out / "timestamp.txt").write_text(datetime.now(timezone.utc).isoformat())
+        capture(player, out)
     report(out)
 
 
