@@ -16,10 +16,11 @@ and an internet connection can all be off. The generated links below work in a p
 - [Relationship guide](.local/database/relationships.md) with examples and [unresolved references](.local/database/unresolved_links.csv)
 - [Table inventory](.local/database/datasets.csv) and [column types](.local/database/fields.csv)
 - [Offline workflow and verification](OFFLINE.md)
+- [Windows DMM reverse-engineering and offline architecture](DMM_REVERSE_ENGINEERING.md)
 
 ## Capture and analysis tools
 
-See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11.
+See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11 and [DMM reverse-engineering notes](DMM_REVERSE_ENGINEERING.md) for the Windows DMM 4.6.4 metadata, API, asset, and offline server findings.
 
 | Tool | Output |
 | --- | --- |
@@ -27,6 +28,10 @@ See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11
 | `database.py`, `reports.py` | Offline SQLite, resource indexes and relationship reports |
 | `offline.py`, `Search.cmd` | Read-only record search and lookup |
 | `verify_offline.py` | Full comparison of the database with the archive |
+| `compare_dmm.py` | Read-only Android snapshot vs Windows DMM catalog, dependency and row parity check |
+| `unity_code.py` | Android vs DMM scenes, MonoScript signatures, component bindings and v31 metadata summary |
+| `metadata_extract.py` | Full IL2CPP v31 type/enum/API/player-state SQLite & JSON extractor plus 267-bundle crosswalk |
+| `test_dmm.py` | Synthetic unit tests for `compare_dmm.py`, `unity_code.py` and `metadata_extract.py` |
 | `inventory.py` | Local bundle sizes and a cross-reference to two public projects |
 | `unity_report.py` | Scene list, manifest validation and bundle dependencies |
 | `compare_fields.py`, `coverage_refs.py` | Pinned reference schemas and translator IDs |
