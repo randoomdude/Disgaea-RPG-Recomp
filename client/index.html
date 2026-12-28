@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Netherworld Offline Client</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/client/styles.css">
+</head>
+<body>
+<div id="loadbar" class="loadbar" aria-hidden="true"></div>
+
+<header class="hud" id="hud" role="banner">
+  <div class="brand"><span class="brand-mark">&#9670;</span><span class="brand-text">NETHERWORLD</span></div>
+  <div class="hud-cells" id="hud-cells"></div>
+</header>
+
+<div class="shell">
+  <nav class="nav" id="nav" aria-label="Main navigation"></nav>
+  <main class="view" id="view" tabindex="-1"></main>
+</div>
+
+<div id="error-banner" class="error-banner" hidden role="alert"></div>
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<div id="modal-root"></div>
+<div id="reveal-root"></div>
+
+<noscript><p style="padding:2rem;color:#fff">This client requires JavaScript.</p></noscript>
+<script src="/client/app.js"></script>
+</body>
+</html>

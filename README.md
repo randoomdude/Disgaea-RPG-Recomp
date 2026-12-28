@@ -18,6 +18,23 @@ and an internet connection can all be off. The generated links below work in a p
 - [Offline workflow and verification](OFFLINE.md)
 - [Windows DMM reverse-engineering and offline architecture](DMM_REVERSE_ENGINEERING.md)
 
+## Launch the custom Windows client
+
+Double-click **LaunchDisgaeaOffline.cmd** in Windows Explorer or run:
+
+~~~powershell
+.\.local\venv\Scripts\python.exe -m offline_server.launcher
+~~~
+
+The launcher starts (or safely reuses) the local server on `http://127.0.0.1:8765` and opens a standalone Microsoft Edge app window (`--app=http://127.0.0.1:8765/client`), falling back to your default browser if Edge is unavailable. It loads pure HTML/CSS/JS with zero external URLs and lazily decodes real DMM Windows `UnityFS` textures read-only from `%USERPROFILE%\AppData\LocalLow\disgaearpg\DisgaeaRPG\assetbundle` into `.local/asset_cache/` PNGs (with SVG fallbacks if missing).
+
+- **Home:** Netherworld backdrop, favorite character art, inline rename, currency/rank cards, quick links, recent pulls
+- **Summon:** searchable 1,381-banner catalog, artwork/pick-up filters, ticket item input, rate pills, animated card-flip reveal overlay
+- **Roster & Party:** face icon grid, inspector (stats, skills, lock, favorite, rename, rebirth, level up, sell, weapon/armor slots, starter gear), 10-deck builder
+- **Story Viewer:** searchable story stages (`101101` pinned), VN stage with character portraits, `#NAME#` substitution, auto-play, clear tracking
+- **Battle Sandbox:** searchable combat stages (`100101`/`5010101` pinned), wave preview, active session resume/reset, auto-battle preview, win/retreat/skip, result modal
+- **Settings / Admin:** unlimited/authentic presets, 100% ★4 override, pickup boost, pity, AP mode, grants, unlock stories, reset save
+
 ## Run the offline server (Phases 1 & 2)
 
 Double-click **StartOfflineServer.cmd** in Windows Explorer or run:
@@ -45,7 +62,9 @@ See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11
 | `compare_dmm.py` | Read-only Android snapshot vs Windows DMM catalog, dependency and row parity check |
 | `unity_code.py` | Android vs DMM scenes, MonoScript signatures, component bindings and v31 metadata summary |
 | `metadata_extract.py` | Full IL2CPP v31 type/enum/API/player-state SQLite & JSON extractor plus 267-bundle crosswalk |
-| `offline_server/`, `StartOfflineServer.cmd` | Phases 1 & 2 stdlib-only local JSON-RPC server, `save.sqlite3` store, gacha & battle engines, and `/admin` dashboard |
+| `offline_server/`, `StartOfflineServer.cmd` | Phases 1 & 2 stdlib-only local JSON-RPC server, `save.sqlite3` store, gacha & battle engines, `/admin` dashboard, asset bridge, `/client/api/*`, and Edge launcher |
+| `client/`, `LaunchDisgaeaOffline.cmd` | Custom zero-dependency Windows desktop client (Edge `--app` window) with 6 screens backed by local assets and `/api/v1` |
+| `test_offline_client.py` | Asset bridge, `/client/api/*`, static security, launcher, and end-to-end client workflow tests |
 | `test_offline_server.py` | Phase 1 unit, Monte Carlo, security, and live HTTP integration tests |
 | `test_offline_server_phase2.py` | Phase 2 unit, battle/drop/skip/story/deck/equipment/innocent, review-fix, and live HTTP tests |
 | `test_dmm.py` | Synthetic unit tests for `compare_dmm.py`, `unity_code.py` and `metadata_extract.py` |
