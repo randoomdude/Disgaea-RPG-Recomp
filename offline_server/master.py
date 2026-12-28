@@ -1,5 +1,9 @@
 """Read-only master data and startup indexes."""
+from bisect import bisect_right
+from functools import cached_property, lru_cache
 import json
+from operator import itemgetter
+from threading import Lock
 from pathlib import Path
 import sqlite3
 
@@ -46,8 +50,11 @@ class MasterData:
     def _load(self):
         def rows(name):
             table = self._table(name).replace('"', '""')
-            for row in self._conn.execute(f'SELECT * FROM "{table}"'):
-                yield dict(row)
+            cursor = self._conn.execute(f'SELECT * FROM "{table}"')
+            cursor.row_factory = None
+            names = tuple(col[0] for col in cursor.description)
+            for row in cursor:
+                yield dict(zip(names, row))
 
         def indexed(name):
             return {r["id"]: r for r in rows(name)}
@@ -67,7 +74,6 @@ class MasterData:
             g["_count_bonus_group_ids"] = _numbers(g["count_bonus_m_gacha_group_ids"], skip_zero=True)
         self.gacha_lots = grouped("m_gachalot")
         self.gacha_groups = indexed("m_gachagroup")
-        self.gacha_group_items = grouped("m_gachagroupitem", "m_gacha_group_id")
         self.gacha_selection_chars = grouped("m_gachaselectioncharacter")
         self.gacha_pickups = {}
         for r in rows("m_gachapickup"):
@@ -89,6 +95,114 @@ class MasterData:
         self.player_ranks = indexed("m_playerrank")
         self.character_levels = list(rows("m_characterlevel"))
         self.sub_tutorial_ids = list(indexed("m_subtutorial")) if "m_subtutorial" in self.allowed_tables else []
+
+        self.areas = indexed("m_area")
+        self.area_rewards = grouped("m_areareward", "m_area_id")
+        self.episodes = indexed("m_episode")
+        self.memories = indexed("m_memory")
+        self.memory_stories = grouped("m_memorystory", "m_memory_id")
+        self.character_stories = indexed("m_characterstory")
+        self.character_stories_by_char = {}
+        for row in self.character_stories.values():
+            self.character_stories_by_char.setdefault(row["m_character_id"], []).append(row)
+        self.home_customize_ids = {r[0] for r in self._conn.execute("SELECT id FROM m_homecustomize")}
+        self.award_ids = {r[0] for r in self._conn.execute("SELECT id FROM m_award")}
+        self.innocents = indexed("m_innocent")
+        self.innocent_effect_values = grouped("m_innocenteffectvalue", "effect_type")
+        self.character_levels_sorted = sorted(self.character_levels, key=itemgetter("need_exp", "lv"))
+        self.player_ranks_sorted = sorted(self.player_ranks.values(), key=itemgetter("need_exp", "rank"))
+        self._enemy_cache = {}
+        self._enemy_lock = Lock()
+        # Bind caches to this database, so reopening another database cannot reuse old rows.
+        self._query = lru_cache(maxsize=256)(self._query)
+
+    @cached_property
+    def gacha_group_items(self):
+        # Large Phase 1 index. Keep the same complete dictionary on first access.
+        groups = {}
+        cursor = self._conn.execute("SELECT * FROM m_gachagroupitem")
+        cursor.row_factory = None
+        names = tuple(col[0] for col in cursor.description)
+        for values in cursor:
+            row = dict(zip(names, values))
+            groups.setdefault(row["m_gacha_group_id"], []).append(row)
+        return groups
+
+    def _query(self, sql, *args):
+        return [dict(r) for r in self._conn.execute(sql, args)]
+
+    @staticmethod
+    def _stage(row):
+        types, ids, rarities, nums = (_numbers(row["present_" + key])
+                                     for key in ("types", "ids", "rarities", "nums"))
+        presents = [dict(present_type=t, present_id=i, present_num=n,
+                         present_rarity=rarities[j] if j < len(rarities) else 0)
+                    for j, (t, i, n) in enumerate(zip(types, ids, nums)) if t and n]
+        return dict(row, _presents=presents)
+
+    def get_stage(self, stage_id: int) -> dict | None:
+        rows = self._query("SELECT * FROM m_stage WHERE id=?", stage_id)
+        return self._stage(rows[0]) if rows else None
+
+    def get_area_stages(self, area_id: int) -> list[dict]:
+        return self._query("SELECT * FROM m_stage WHERE m_area_id=? ORDER BY no, sort, id", area_id)
+
+    def get_episode_areas(self, episode_id: int) -> list[dict]:
+        return self._query("SELECT * FROM m_area WHERE m_episode_id=? ORDER BY sort, id", episode_id)
+
+    def list_stages(self, q: str = "", limit: int = 50, offset: int = 0) -> tuple[int, list[dict]]:
+        if type(limit) is not int or type(offset) is not int or min(limit, offset) < 0:
+            raise ValueError("Invalid limit or offset")
+        where = " WHERE name LIKE ? OR id=?" if q else ""
+        args = (f"%{q}%", q) if q else ()
+        total = self._conn.execute("SELECT count(*) FROM m_stage" + where, args).fetchone()[0]
+        rows = self._conn.execute("SELECT * FROM m_stage" + where + " ORDER BY id LIMIT ? OFFSET ?",
+                                  (*args, limit, offset))
+        return total, [dict(row) for row in rows]
+
+    def get_stage_enemy_groups(self, stage_id: int) -> list[dict]:
+        return self._query("SELECT * FROM m_stageenemygroup WHERE m_stage_id=? ORDER BY wave,id", stage_id)
+
+    def get_enemy_group_positions(self, group_id: int) -> list[dict]:
+        return self._query("SELECT * FROM m_enemygroupposition WHERE m_enemy_group_id=? "
+                           "ORDER BY position,id", group_id)
+
+    def get_enemies(self, enemy_ids: list[int]) -> dict[int, dict]:
+        with self._enemy_lock:
+            cache = self._enemy_cache
+            ids = dict.fromkeys(enemy_ids)
+            missing = [i for i in ids if i not in cache]
+            for start in range(0, len(missing), 500):
+                batch = missing[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows = self._conn.execute(f"SELECT * FROM m_enemy WHERE id IN ({marks})", batch)
+                cache.update(dict.fromkeys(batch))
+                cache.update((r["id"], dict(r)) for r in rows)
+            result = {i: cache[i] for i in ids if cache[i] is not None}
+            if len(cache) > 512:
+                self._enemy_cache = dict(list(cache.items())[-512:])
+            return result
+
+    def get_stage_missions(self, stage_id: int) -> list[dict]:
+        return self._query("SELECT * FROM m_stagemission WHERE m_stage_id=? ORDER BY sort,id", stage_id)
+
+    def get_story(self, story_id: int) -> dict | None:
+        rows = self._query("SELECT * FROM m_story WHERE id=?", story_id)
+        return rows[0] if rows else None
+
+    def get_story_talks(self, story_id: int) -> list[dict]:
+        return self._query("SELECT * FROM m_storytalk WHERE m_story_id=? ORDER BY no,id", story_id)
+
+    def all_story_stages(self) -> list[dict]:
+        return self._query("SELECT id,m_area_id,rank,m_story_id FROM m_stage WHERE m_story_id>0 ORDER BY id")
+
+    def compute_rank_for_exp(self, exp_total: int) -> dict:
+        rows = self.player_ranks_sorted
+        return rows[max(0, bisect_right(rows, exp_total, key=itemgetter("need_exp")) - 1)]
+
+    def compute_level_for_exp(self, exp_total: int) -> int:
+        rows = self.character_levels_sorted
+        return rows[max(0, bisect_right(rows, exp_total, key=itemgetter("need_exp")) - 1)]["lv"]
 
     def read_table_page(self, table_name: str, page: int = 1, page_size: int = 1000) -> dict:
         name = self._table(table_name)

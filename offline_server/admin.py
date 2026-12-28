@@ -3,6 +3,7 @@ import html
 import json
 import random
 
+from . import battle_engine
 from .config import save_config
 from .gacha_engine import execute_gacha, grant_character
 from .rpc import ApiError, _reject_nonfinite
@@ -12,6 +13,9 @@ _ADMIN_ROUTES = {
     "/admin/banners": {"GET"},
     "/admin/roster": {"GET"},
     "/admin/history": {"GET"},
+    "/admin/stages": {"GET"},
+    "/admin/decks": {"GET"},
+    "/admin/unlock_stories": {"POST"},
     "/admin/summon": {"POST"},
     "/admin/grant": {"POST"},
     "/admin/config": {"POST"},
@@ -63,8 +67,12 @@ def _api(ctx, method, path, query, data):
         return value[0] if isinstance(value, list) else value
 
     limit = max(1, min(5000, int(param("limit", {"/admin/banners": 50,
+                                                "/admin/stages": 50,
                                                 "/admin/roster": 200}.get(path, 100)))))
     offset = max(0, int(param("offset", 0)))
+    if method == "GET" and path == "/admin/stages":
+        total, stages = master.list_stages(param("q", "").strip(), limit, offset)
+        return {"total": total, "stages": stages}
     if method == "GET" and path == "/admin/banners":
         q = param("q", "").strip().casefold()
         matches = [g for g in master.gachas.values() if q in str(g["id"]) or q in g["name"].casefold()]
@@ -73,6 +81,14 @@ def _api(ctx, method, path, query, data):
 
     with save.tx() as (conn, delta):
         profile = save.ensure_seeded(conn, delta, master)
+        if method == "GET" and path == "/admin/decks":
+            return dict(decks=save.get_decks(conn), weapons=save.get_weapons(conn),
+                        equipments=save.get_equipments(conn), innocents=save.get_innocents(conn),
+                        active_battle=save.get_active_battle_session(conn),
+                        cleared_stages=len(save.get_clear_stages(conn)),
+                        memories=len(save.get_memories(conn)))
+        if method == "POST" and path == "/admin/unlock_stories":
+            return save.unlock_all_stories(conn, delta, master)
         if method == "GET" and path == "/admin/status":
             counts = {key: conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                       for key, table in (("characters", "t_character"), ("history", "gacha_history"),
@@ -118,6 +134,18 @@ def _api(ctx, method, path, query, data):
             if char := _number(data, "m_character_id"):
                 grant_character(ctx, conn, delta, char, level=_number(data, "level", 1),
                                 rarity=_number(data, "rarity") or None)
+            for key, grant in (("m_weapon_id", battle_engine.grant_weapon),
+                               ("m_equipment_id", battle_engine.grant_equipment),
+                               ("m_innocent_id", battle_engine.grant_innocent)):
+                if key in data:
+                    grant(ctx, conn, delta, _number(data, key))
+            if "m_memory_id" in data:
+                memory = _number(data, "m_memory_id")
+                if not memory or memory not in master.memories:
+                    raise ValueError("Unknown memory")
+                existing = save.get_memory(conn, memory)
+                save.upsert_memory(conn, delta, memory,
+                                   piece_num=(existing["piece_num"] if existing else 0) + 1)
             return {"after_t_data": delta.to_update_player_data()}
     raise ApiError(404, 404, "Unknown admin route")
 
@@ -172,14 +200,25 @@ article{background:#282b41;padding:12px;border-radius:9px;overflow-wrap:anywhere
 <div id="pityFields" class="row"></div><button>Save rules</button></form>
 <small>Authentic applies prices, dates and limits. Unlimited ignores them. Fixed slots use their own pool.</small></details>
 <details><summary>Grant resources and characters</summary><form id="grant" class="row"></form></details>
+<section><h2>Phase 2 · Decks and stories</h2>
+<div id="deckSummary"></div><small id="battleSummary"></small>
+<form class="row" id="gearGrant">
+<label>Weapon ID<input id="m_weapon_id" type="number" min="1"></label>
+<label>Equipment ID<input id="m_equipment_id" type="number" min="1"></label>
+<label>Innocent ID<input id="m_innocent_id" type="number" min="1"></label>
+<label>Memory ID<input id="m_memory_id" type="number" min="1"></label>
+<button>Grant IDs</button><button type="button" id="unlock">Unlock all stories</button></form>
+<form class="row" id="stageSearch"><input id="stageQuery" placeholder="Stage name or ID" aria-label="Stage search">
+<button>Search stages</button><small id="stageCount"></small></form>
+<div class="grid scroll" id="stageResults"></div></section>
 <section><div class="row"><h2>Roster</h2><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button></div>
 <div class="grid scroll" id="roster"></div></section>
 <section><h2>Recent draws</h2><div class="scroll" id="history"></div></section>
 <button id="reset">Reset save</button>
 <script>
 const $=id=>document.getElementById(id);
-function escapeHtml(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-const fields=(keys)=>keys.map(k=>`<label>${escapeHtml(k.replaceAll('_',' '))}<input type="number" min="0" id="${escapeHtml(k)}"></label>`).join('');
+function esc(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+const fields=(keys)=>keys.map(k=>`<label>${esc(k.replaceAll('_',' '))}<input type="number" min="0" id="${esc(k)}"></label>`).join('');
 const resources=['free_stones','paid_stones','hl','item_id','item_num','m_character_id','rarity','level'];
 const pityKeys=['hard_r4_every','soft_start','soft_step_permille'];
 $('grant').innerHTML=fields(resources)+'<button>Grant</button>';
@@ -200,9 +239,17 @@ function select(){
 function filter(){
  const q=$('search').value.toLowerCase(),old=$('banner').value||'100001';
  $('banner').innerHTML=banners.filter(b=>(b.id+' '+b.name).toLowerCase().includes(q)).map(b=>
- `<option value="${b.id}" ${b.id==old?'selected':''}>${b.id} · ${escapeHtml(b.name)}</option>`).join('');select()
+ `<option value="${b.id}" ${b.id==old?'selected':''}>${b.id} · ${esc(b.name)}</option>`).join('');select()
 }
-function cards(rows){return rows.map(r=>`<article><b>★${r.rarity}</b> ${escapeHtml(r.name)}<br><small>#${r.id} · Lv ${r.lv||r.level||1} · Master ${r.item_id||r.m_character_id}</small></article>`).join('')}
+function cards(rows){return rows.map(r=>`<article><b>★${r.rarity}</b> ${esc(r.name)}<br><small>#${r.id} · Lv ${r.lv||r.level||1} · Master ${r.item_id||r.m_character_id}</small></article>`).join('')}
+async function refreshDecks(){
+ const d=await api('decks'),b=d.active_battle;
+ const decks=d.decks.map(row=>'#'+row.deck_no+' '+row.name).join(', ');
+ $('deckSummary').textContent=['Decks ('+d.decks.length+') '+decks,d.weapons.length+' weapons',
+  d.equipments.length+' equipment',d.innocents.length+' innocents',d.cleared_stages+' stages cleared',
+  d.memories+' memories'].join(' · ');
+ $('battleSummary').textContent='Active battle '+(b?'#'+b.id+' · Stage '+b.m_stage_id+' · Deck '+b.t_deck_no:'— none');
+}
 async function refresh(init=false){
  const s=await api('status'),g=s.config.gacha;
  $('balance').textContent=[g.mode,...s.stones.map(r=>(r.stone_type?'Paid ':'Free ')+r.num.toLocaleString()),s.hl.toLocaleString()+' HL',s.counts.characters+' owned',s.counts.history+' draws'].join('   ·   ');
@@ -210,12 +257,28 @@ async function refresh(init=false){
  $('mode').value=g.mode;$('source').value=g.rates.source;$('boost').value=g.rates.pickup_boost;$('pity').value=g.pity.mode;
  pityKeys.forEach(k=>$(k).value=g.pity[k]);[2,3,4].forEach(k=>$('star_'+k).value=g.rates.override_lot_weights[k]??[800,170,30][k-2])
  }
+ await refreshDecks();
  const r=await api('roster?limit=60&offset='+offset);
  $('roster').innerHTML=cards(r.roster)||'No characters yet.';$('prev').disabled=!offset;$('next').disabled=offset+60>=r.total;
  $('page').textContent=r.total?(offset+1)+'-'+Math.min(offset+60,r.total)+' of '+r.total:'';
- $('history').innerHTML=(await api('history')).history.map(h=>`<p><small>${escapeHtml(h.drawn_at)} · ${escapeHtml(h.source)}</small> <b>★${h.rarity}</b> ${escapeHtml(h.name)} · ${escapeHtml(h.banner_name)}</p>`).join('')||'No draws yet.'
+ $('history').innerHTML=(await api('history')).history.map(h=>`<p><small>${esc(h.drawn_at)} · ${esc(h.source)}</small> <b>★${h.rarity}</b> ${esc(h.name)} · ${esc(h.banner_name)}</p>`).join('')||'No draws yet.'
 }
 const values=keys=>Object.fromEntries(keys.filter(k=>$(k).value!=='').map(k=>[k,+$(k).value]));
+$('gearGrant').onsubmit=action(async()=>{
+ const ids=values(['m_weapon_id','m_equipment_id','m_innocent_id','m_memory_id']);
+ if(!Object.keys(ids).length)throw Error('Enter at least one ID.');
+ await api('grant',ids);$('gearGrant').reset();await refreshDecks();$('notice').textContent='Grant saved.'
+});
+$('unlock').onclick=action(async()=>{
+ if(!confirm('Mark all story stages cleared and memory stories read?'))return;
+ const r=await api('unlock_stories',{});await refreshDecks();
+ $('notice').textContent='Unlocked '+r.stages+' stages and '+r.memory_stories+' memory stories.'
+});
+$('stageSearch').onsubmit=action(async()=>{
+ const r=await api('stages?q='+encodeURIComponent($('stageQuery').value));
+ $('stageCount').textContent='Showing '+r.stages.length+' of '+r.total;
+ $('stageResults').innerHTML=r.stages.map(s=>`<article><b>#${esc(s.id)}</b> ${esc(s.name)}</article>`).join('')
+});
 $('rules').onsubmit=action(async()=>{
  const u=$('mode').value==='unlimited';
  await api('config',{gacha:{mode:$('mode').value,price_multiplier:u?0:1,ignore_open_close:u,ignore_limits:u,ignore_series_limits:u,all_gachas_available:u,

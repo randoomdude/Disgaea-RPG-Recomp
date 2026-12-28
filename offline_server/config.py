@@ -39,6 +39,15 @@ class GachaConfig:
 
 
 @dataclass
+class BattleConfig:
+    mode: str = "trust_client"
+    ap_cost: str = "free"
+    exp_multiplier: float = 1.0
+    hl_per_exp: int = 10
+    drop_multiplier: float = 1.0
+
+
+@dataclass
 class HttpConfig:
     host: str = "127.0.0.1"
     port: int = 8765
@@ -93,6 +102,7 @@ class ServerConfig:
     versions: VersionConfig = field(default_factory=VersionConfig)
     story: dict = field(default_factory=lambda: {"unlock_all": False})
     ads: dict = field(default_factory=lambda: {"grant_rewards_directly": False})
+    battle: BattleConfig = field(default_factory=BattleConfig)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -104,6 +114,11 @@ class ServerConfig:
     def apply_patch(self, patch: dict) -> "ServerConfig":
         data = self.to_dict()
         _merge(data, patch)
+        battle = data["battle"]
+        if battle["mode"] not in ("trust_client", "authentic"):
+            raise ValueError("battle.mode")
+        if battle["ap_cost"] not in ("free", "authentic"):
+            raise ValueError("battle.ap_cost")
         g = data["gacha"]
         if g["mode"] not in ("unlimited", "authentic"):
             raise ValueError("gacha.mode")
@@ -115,7 +130,8 @@ class ServerConfig:
             raise ValueError("server.port")
         return ServerConfig(PlayerConfig(**data["player"]), TutorialConfig(**data["tutorial"]),
                             GachaConfig(**g), HttpConfig(**data["server"]),
-                            VersionConfig(**data["versions"]), data["story"], data["ads"])
+                            VersionConfig(**data["versions"]), data["story"], data["ads"],
+                            BattleConfig(**battle))
 
 
 def load_config(path: Path | None = None) -> ServerConfig:

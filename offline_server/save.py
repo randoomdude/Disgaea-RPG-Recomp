@@ -387,6 +387,262 @@ class SaveStore:
         row["max_lv"] = max(lv, row.get("max_lv", 0))
         return self._put(conn, delta, table, row)
 
+
+    def _merge_row(self, conn, delta, table, key, fields):
+        existing = _one(conn, table, **key)
+        data = {**fields, **key}
+        if existing:
+            data["id"] = existing["id"]
+        return self._put(conn, delta, table, data, insert=existing is None)
+
+    def delete_row(self, conn, delta, table, pk):
+        keys = _KEYS[_table(table)]
+        values = (pk,) if len(keys) == 1 else tuple(pk)
+        if not keys or len(values) != len(keys):
+            raise ValueError("Invalid primary key")
+        where = " AND ".join(f'"{key}"=?' for key in keys)
+        if conn.execute(f'DELETE FROM "{table}" WHERE {where}', values).rowcount:
+            delta.delete(table, pk)
+            return True
+        return False
+
+    def get_decks(self, conn):
+        return _many(conn, "t_deck")
+
+    def get_deck(self, conn, deck_no: int):
+        return _one(conn, "t_deck", deck_no=deck_no)
+
+    def upsert_deck(self, conn, delta, deck_no: int, *, name=None, positions=None,
+                    leader_t_character_id=None, leader_m_character_id=None, t_memory_ids=None):
+        fields = dict(name=name, leader_t_character_id=leader_t_character_id,
+                      leader_m_character_id=leader_m_character_id, t_memory_ids=t_memory_ids)
+        if isinstance(positions, dict):
+            for key, value in positions.items():
+                key = str(key).removeprefix("pos")
+                if key not in ("1", "2", "3", "4", "5"):
+                    raise ValueError("Invalid deck position")
+                fields["pos" + key] = value
+        elif positions is not None:
+            if len(positions) > 5:
+                raise ValueError("Too many deck positions")
+            fields.update({f"pos{i+1}": positions[i] if i < len(positions) else 0 for i in range(5)})
+        return self._merge_row(conn, delta, "t_deck", dict(deck_no=deck_no),
+                               {k: v for k, v in fields.items() if v is not None})
+
+    def get_deck_groups(self, conn):
+        return _many(conn, "t_deck_group")
+
+    def upsert_deck_group(self, conn, delta, deck_group_no: int, name: str):
+        return self._merge_row(conn, delta, "t_deck_group", dict(deck_group_no=deck_group_no),
+                               dict(name=name))
+
+    def get_weapons(self, conn):
+        return _many(conn, "t_weapon")
+
+    def get_weapon(self, conn, wid: int):
+        return _one(conn, "t_weapon", id=wid)
+
+    def insert_weapon(self, conn, delta, row: dict):
+        return self._put(conn, delta, "t_weapon", row, insert=True)
+
+    def update_weapon(self, conn, delta, wid: int, **fields):
+        if not self.get_weapon(conn, wid):
+            raise ValueError("Unknown weapon")
+        return self._put(conn, delta, "t_weapon", {**fields, "id": wid})
+
+    def upsert_weapon_collection(self, conn, delta, m_weapon_id: int, rarity_value: int = 0):
+        tier = "legend" if rarity_value >= 70 else "rare" if rarity_value >= 40 else "common"
+        return self._merge_row(conn, delta, "t_weapon_collection", dict(m_weapon_id=m_weapon_id),
+                               {"got_flg_" + tier: 1})
+
+    def get_equipments(self, conn):
+        return _many(conn, "t_equipment")
+
+    def get_equipment(self, conn, eid: int):
+        return _one(conn, "t_equipment", id=eid)
+
+    def insert_equipment(self, conn, delta, row: dict):
+        return self._put(conn, delta, "t_equipment", row, insert=True)
+
+    def update_equipment(self, conn, delta, eid: int, **fields):
+        if not self.get_equipment(conn, eid):
+            raise ValueError("Unknown equipment")
+        return self._put(conn, delta, "t_equipment", {**fields, "id": eid})
+
+    def upsert_equipment_collection(self, conn, delta, m_equipment_id: int, rarity_value: int = 0):
+        tier = "legend" if rarity_value >= 70 else "rare" if rarity_value >= 40 else "common"
+        return self._merge_row(conn, delta, "t_equipment_collection", dict(m_equipment_id=m_equipment_id),
+                               {"got_flg_" + tier: 1})
+
+    def get_innocents(self, conn):
+        return _many(conn, "t_innocent")
+
+    def get_innocent(self, conn, iid: int):
+        return _one(conn, "t_innocent", id=iid)
+
+    def insert_innocent(self, conn, delta, row: dict):
+        return self._put(conn, delta, "t_innocent", row, insert=True)
+
+    def update_innocent(self, conn, delta, iid: int, **fields):
+        if not self.get_innocent(conn, iid):
+            raise ValueError("Unknown innocent")
+        return self._put(conn, delta, "t_innocent", {**fields, "id": iid})
+
+    def delete_innocents(self, conn, delta, iids: list[int]) -> list[int]:
+        return [iid for iid in iids if self.delete_row(conn, delta, "t_innocent", iid)]
+
+    def get_equipment_decks(self, conn):
+        return _many(conn, "t_equipment_deck")
+
+    def get_equipment_deck(self, conn, deck_no: int):
+        return _one(conn, "t_equipment_deck", equipment_deck_no=deck_no)
+
+    def upsert_equipment_deck(self, conn, delta, deck_no: int, **fields):
+        return self._merge_row(conn, delta, "t_equipment_deck", dict(equipment_deck_no=deck_no), fields)
+
+    def get_memories(self, conn):
+        return _many(conn, "t_memory")
+
+    def get_memory(self, conn, m_memory_id: int):
+        return _one(conn, "t_memory", m_memory_id=m_memory_id)
+
+    def upsert_memory(self, conn, delta, m_memory_id: int, *, piece_num=None, read_m_story_ids=None):
+        fields = dict(piece_num=piece_num, read_m_story_ids=read_m_story_ids)
+        return self._merge_row(conn, delta, "t_memory", dict(m_memory_id=m_memory_id),
+                               {k: v for k, v in fields.items() if v is not None})
+
+    def get_clear_stages(self, conn):
+        return _many(conn, "t_clear_stage")
+
+    def get_stage_current(self, conn, episode_type: int):
+        return _one(conn, "t_stage_current", episode_type=episode_type)
+
+    def upsert_stage_current(self, conn, delta, episode_type: int, current_id: int):
+        return self._merge_row(conn, delta, "t_stage_current", dict(episode_type=episode_type),
+                               dict(current_id=current_id))
+
+    def get_clear_stage(self, conn, m_stage_id: int, rank: int = 1):
+        return _one(conn, "t_clear_stage", m_stage_id=m_stage_id, rank=rank)
+
+    def upsert_clear_stage(self, conn, delta, m_stage_id: int, rank: int = 1, **fields):
+        return self._merge_row(conn, delta, "t_clear_stage", dict(m_stage_id=m_stage_id, rank=rank), fields)
+
+    def get_stage_mission(self, conn, m_stage_id: int, rank: int = 1):
+        return _one(conn, "t_stage_mission", m_stage_id=m_stage_id, rank=rank)
+
+    def upsert_stage_mission(self, conn, delta, m_stage_id: int, rank: int = 1, **fields):
+        return self._merge_row(conn, delta, "t_stage_mission", dict(m_stage_id=m_stage_id, rank=rank), fields)
+
+    def get_clear_areas(self, conn, rank: int = 1):
+        return _one(conn, "t_clear_areas", rank=rank)
+
+    def add_clear_area(self, conn, delta, rank: int, m_area_id: int):
+        old = self.get_clear_areas(conn, rank)
+        ids = old["m_area_ids"] if old else []
+        if m_area_id in ids:
+            return old
+        return self._merge_row(conn, delta, "t_clear_areas", dict(rank=rank),
+                               dict(m_area_ids=[*ids, m_area_id]))
+
+    def get_clear_episodes(self, conn, rank: int = 1):
+        return _one(conn, "t_clear_episodes", rank=rank)
+
+    def add_clear_episode(self, conn, delta, rank: int, m_episode_id: int):
+        old = self.get_clear_episodes(conn, rank)
+        ids = old["m_episode_ids"] if old else []
+        if m_episode_id in ids:
+            return old
+        return self._merge_row(conn, delta, "t_clear_episodes", dict(rank=rank),
+                               dict(m_episode_ids=[*ids, m_episode_id]))
+
+    def get_skip_parties(self, conn):
+        return _many(conn, "t_skip_party")
+
+    def upsert_skip_party(self, conn, delta, m_stage_id: int, m_character_ids: list[int]):
+        ids = m_character_ids + [0] * 5
+        return self._merge_row(conn, delta, "t_skip_party", dict(m_stage_id=m_stage_id),
+                               {f"m_character_id{i+1}": ids[i] for i in range(5)})
+
+    def upsert_sub_tutorial(self, conn, delta, m_sub_tutorial_id: int, status: int = 1):
+        return self._merge_row(conn, delta, "t_sub_tutorial", dict(m_sub_tutorial_id=m_sub_tutorial_id),
+                               dict(status=status))
+
+    def get_setting(self, conn):
+        return _one(conn, "t_player_setting", id=1)
+
+    def upsert_setting(self, conn, delta, **fields):
+        return self._put(conn, delta, "t_player_setting", {**fields, "id": 1})
+
+    def get_record(self, conn):
+        return _one(conn, "t_player_record", t_player_id=1)
+
+    def update_record(self, conn, delta, **fields):
+        return self._put(conn, delta, "t_player_record", {**fields, "t_player_id": 1})
+
+    def upsert_home_customize(self, conn, delta, row):
+        return self._merge_row(conn, delta, "t_home_customize",
+                               dict(m_home_customize_id=row["m_home_customize_id"]), row)
+
+    def upsert_award(self, conn, delta, row):
+        return self._merge_row(conn, delta, "t_award", dict(m_award_id=row["m_award_id"],
+                               m_character_id=row.get("m_character_id", 0)), row)
+
+    def unlock_all_stories(self, conn, delta, master: MasterData) -> dict:
+        stages = master.all_story_stages()
+        areas, episodes = {}, {}
+        for stage in stages:
+            sid, rank, aid = stage["id"], stage["rank"], stage["m_area_id"]
+            old = self.get_clear_stage(conn, sid, rank) or {}
+            if not old.get("clear_flg"):
+                self.upsert_clear_stage(conn, delta, sid, rank, clear_flg=1,
+                                        clear_num=max(1, old.get("clear_num", 0)))
+            if aid:
+                areas.setdefault(rank, set()).add(aid)
+            eid = master.areas.get(aid, {}).get("m_episode_id")
+            if eid:
+                episodes.setdefault(rank, set()).add(eid)
+        for table, field, groups in (("t_clear_areas", "m_area_ids", areas),
+                                     ("t_clear_episodes", "m_episode_ids", episodes)):
+            for rank, ids in groups.items():
+                old = _one(conn, table, rank=rank) or {}
+                self._merge_row(conn, delta, table, dict(rank=rank),
+                                {field: sorted(ids.union(old.get(field, [])))})
+        count = 0
+        for mid, rows in master.memory_stories.items():
+            old = self.get_memory(conn, mid) or {}
+            ids = {r["m_story_id"] for r in rows}
+            count += len(ids)
+            self.upsert_memory(conn, delta, mid, read_m_story_ids=sorted(ids.union(old.get("read_m_story_ids", []))))
+        return dict(stages=len(stages), areas=sum(map(len, areas.values())),
+                    episodes=sum(map(len, episodes.values())), memories=len(master.memory_stories),
+                    memory_stories=count)
+
+    def get_active_battle_session(self, conn):
+        row = conn.execute("SELECT * FROM battle_session WHERE state='started' ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None:
+            return None
+        data = dict(row)
+        for field in ("t_character_ids", "request_json", "response_json"):
+            data[field] = json.loads(data[field]) if data[field] else None
+        return data
+
+    def create_battle_session(self, conn, *, m_stage_id, rank, battle_type, t_deck_no,
+                              t_character_ids, act_spent, request_json, response_json) -> dict:
+        def encode(value):
+            return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+        conn.execute("INSERT INTO battle_session(started_at,m_stage_id,rank,battle_type,t_deck_no,"
+                     "t_character_ids,act_spent,request_json,response_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                     (now_str(), m_stage_id, rank, battle_type, t_deck_no, encode(t_character_ids),
+                      act_spent, encode(request_json), encode(response_json)))
+        return self.get_active_battle_session(conn)
+
+    def end_battle_session(self, conn, session_id: int, state: str = "ended"):
+        if state not in ("ended", "abandoned"):
+            raise ValueError("Invalid session state")
+        return bool(conn.execute("UPDATE battle_session SET state=?,ended_at=? WHERE id=? AND state='started'",
+                                 (state, now_str(), session_id)).rowcount)
+
     def get_gacha_sums(self, conn):
         return _many(conn, "t_gacha_sum")
 
