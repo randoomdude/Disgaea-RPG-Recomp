@@ -16,10 +16,25 @@ and an internet connection can all be off. The generated links below work in a p
 - [Relationship guide](.local/database/relationships.md) with examples and [unresolved references](.local/database/unresolved_links.csv)
 - [Table inventory](.local/database/datasets.csv) and [column types](.local/database/fields.csv)
 - [Offline workflow and verification](OFFLINE.md)
+- [Windows DMM reverse-engineering and offline architecture](DMM_REVERSE_ENGINEERING.md)
+
+## Run the Phase 1 offline server
+
+Double-click **StartOfflineServer.cmd** in Windows Explorer or run:
+
+~~~powershell
+.\.local\venv\Scripts\python.exe -m offline_server
+~~~
+
+The server uses only the Python standard library, opens [the master database](.local/database/disgaea.sqlite3) read-only, writes player state to `.local/offline_server/save.sqlite3`, and binds to loopback only:
+
+- Dashboard: `http://127.0.0.1:8765/admin` (search all 1,381 banners, toggle unlimited/authentic rates & pity, summon, inspect roster/history, grant currency/items, reset save)
+- JSON-RPC API: `POST http://127.0.0.1:8765/api/v1`
+- Health check: `GET http://127.0.0.1:8765/health`
 
 ## Capture and analysis tools
 
-See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11.
+See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11 and [DMM reverse-engineering notes](DMM_REVERSE_ENGINEERING.md) for the Windows DMM 4.6.4 metadata, API, asset, and offline server findings.
 
 | Tool | Output |
 | --- | --- |
@@ -27,6 +42,12 @@ See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11
 | `database.py`, `reports.py` | Offline SQLite, resource indexes and relationship reports |
 | `offline.py`, `Search.cmd` | Read-only record search and lookup |
 | `verify_offline.py` | Full comparison of the database with the archive |
+| `compare_dmm.py` | Read-only Android snapshot vs Windows DMM catalog, dependency and row parity check |
+| `unity_code.py` | Android vs DMM scenes, MonoScript signatures, component bindings and v31 metadata summary |
+| `metadata_extract.py` | Full IL2CPP v31 type/enum/API/player-state SQLite & JSON extractor plus 267-bundle crosswalk |
+| `offline_server/`, `StartOfflineServer.cmd` | Phase 1 stdlib-only local JSON-RPC server, `save.sqlite3` store, gacha engine, and `/admin` dashboard |
+| `test_offline_server.py` | Unit, Monte Carlo, security, and live HTTP integration tests for `offline_server/` |
+| `test_dmm.py` | Synthetic unit tests for `compare_dmm.py`, `unity_code.py` and `metadata_extract.py` |
 | `inventory.py` | Local bundle sizes and a cross-reference to two public projects |
 | `unity_report.py` | Scene list, manifest validation and bundle dependencies |
 | `compare_fields.py`, `coverage_refs.py` | Pinned reference schemas and translator IDs |
