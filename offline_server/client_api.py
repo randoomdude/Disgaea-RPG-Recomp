@@ -6,6 +6,7 @@ from weakref import WeakKeyDictionary
 
 from . import __version__
 from .assets import AssetBridge
+from .battle_payload import build_battle_payload
 from .rpc import AppContext
 
 _CACHE = WeakKeyDictionary()
@@ -72,7 +73,8 @@ def _story(master, number):
     cast = _lookups(master)[1]
     talks = []
     for row in master.get_story_talks(sid):
-        talk = _pick(row, "no bg_id talk_chara_no window_type talk_text")
+        talk = _pick(row, "no bg_id talk_chara_no window_type talk_text "
+                          "bgm se voice_character_id voice_name")
         for key in ("chara1", "chara2", "chara3"):
             char = cast.get(row[key + "_m_story_character_id"])
             name = row[key + "_name"]
@@ -118,10 +120,10 @@ def _stage_page(ctx, stories, combat, q, page):
 
 
 def handle_client_api(ctx: AppContext, assets: AssetBridge, method: str, path: str,
-                      query: dict) -> tuple[int, str, bytes]:
+                      query: dict, audio=None) -> tuple[int, str, bytes]:
     route = path.removeprefix("/client/api/")
     if not path.startswith("/client/api/") or (
-            route not in ("bootstrap", "banners", "stories", "stages")
+            route not in ("bootstrap", "banners", "stories", "stages", "battle/payload")
             and not route.startswith("story/")):
         return _json(404, {"error": "Unknown route"})
     if method != "GET":
@@ -130,7 +132,23 @@ def handle_client_api(ctx: AppContext, assets: AssetBridge, method: str, path: s
     if route == "bootstrap":
         return _json(200, dict(version=__version__, assets_available=assets.available,
                                asset_root=str(assets.asset_root), config=ctx.config.to_dict(),
+                               audio=dict(available=bool(audio and audio.available),
+                                          ffmpeg=bool(audio and audio.ffmpeg_ready),
+                                          format=audio.output_format if audio else ctx.config.audio.format),
                                **_lookups(master)[0]))
+    if route == "battle/payload":
+        values = query.get("session", [])
+        raw = values[0] if isinstance(values, list) and len(values) == 1 else ""
+        digits = raw.lstrip("0") if isinstance(raw, str) and re.fullmatch("[0-9]+", raw) else ""
+        if not digits or len(digits) > 19 or int(digits) > 2**63 - 1:
+            return _json(400, {"error": "Invalid battle session ID"})
+        with ctx.lock, ctx.save.tx() as (conn, _):
+            active = ctx.save.get_active_battle_session(conn)
+            if active is None:
+                return _json(404, {"error": "No active battle"})
+            if active["id"] != int(digits):
+                return _json(409, {"error": "Battle session mismatch"})
+            return _json(200, build_battle_payload(ctx, conn, session=active))
     if route.startswith("story/"):
         return _story(master, route[6:])
 

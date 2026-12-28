@@ -387,6 +387,7 @@ class TestClientApiAndStaticRoutes(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("application/json", headers["content-type"])
         expected_keys = {
+            "audio",
             "version",
             "assets_available",
             "asset_root",

@@ -52,6 +52,9 @@ def _api(ctx, method, path, query, data):
         raise ApiError(405, 405, "Method not allowed")
     save, master = ctx.save, ctx.master
     if method == "POST" and path == "/admin/config":
+        audio = data.get("audio")
+        if isinstance(audio, dict) and {"ffmpeg_path", "streaming_assets", "decoder"}.intersection(audio):
+            raise ValueError("Audio paths and decoder require local configuration")
         cfg = ctx.config.apply_patch(data)
         if ctx.config_path:
             save_config(cfg, ctx.config_path)

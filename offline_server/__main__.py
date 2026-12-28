@@ -6,6 +6,7 @@ import random
 import sqlite3
 
 from .assets import AssetBridge
+from .audio import AudioBridge
 from .config import load_config
 from .master import MasterData
 from .rpc import AppContext
@@ -32,7 +33,9 @@ def running_server(args, cfg):
         with save.tx() as (conn, delta):
             save.ensure_seeded(conn, delta, master)
         bridge = AssetBridge(args.assets, args.asset_cache, master)
-        with create_server(ctx, args.host, args.port, assets=bridge) as server:
+        audio_bridge = AudioBridge(asset_root=bridge.asset_root, cache_dir=bridge.cache_dir / "audio",
+                                   config=cfg.audio)
+        with create_server(ctx, args.host, args.port, assets=bridge, audio=audio_bridge) as server:
             host, port = server.server_address
             base = f"http://{host}:{port}"
             print(f"Client     http://127.0.0.1:{port}/client\n"
