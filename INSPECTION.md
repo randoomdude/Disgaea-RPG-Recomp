@@ -1,8 +1,51 @@
 # Disgaea RPG JP 4.6.4 inspection
 
-Read-only inspection of LDPlayer 11 instance 0 on 2026-12-27. The tools use the local LDPlayer command interface. No ADB settings, account files, app data or game binaries were changed. Process inspection was limited to Android activity, process and memory statistics. No traffic or process memory was captured.
+Inspection of LDPlayer 11 instance 0 on 2026-12-27. The tools use the local LDPlayer command interface for read-only checks. During the download I confirmed the game's 6.919 GB additional-data prompt once. The game writes its own downloads. The tools do not change ADB settings, account files or game binaries. No traffic or process memory was captured.
 
-## Findings
+## Continuing the inspection
+
+### Verified against the downloaded master bundles
+
+All 267 master bundles arrived on December 27. UnityPy found 264 DataList arrays, including three empty lists. The other three bundles (eventsheetrewarddaily, productitem and weaponequipmentrestriction) contained only the standard MonoBehaviour fields in their serialized type trees. A missing list is different from a zero-row list.
+
+The 1,381 gacha rows are configuration records across the catalog. They cannot be used as a count of active banners. All 4,010 lot rows resolved to both a banner and a group. All 178,298 group-item rows resolved to groups. One of 643 count-bonus rows refers to a missing banner and group. Both unresolved references belong to the same row. It may be a placeholder. No behavior on the game server was tested.
+
+The installed character table has 971 IDs. All 967 IDs in the pinned translation reference are present. The five extra character fields described below were also present locally. Across 20 sampled historical schemas, every historical field name appeared in the installed table. The gacha configuration grew from 21 to 27 fields.
+
+### Translation review
+
+Run `.local/venv/Scripts/python.exe translation_audit.py` for the text comparison and `.local/venv/Scripts/python.exe check_links.py` for reference integrity. Both read the downloaded tables on instance 0. The audit also fetches pinned public translator JSON files. These commands write separate dated reports and do not patch the game.
+
+| Field | Installed rows | No reference ID | Unchanged with kana or CJK | Changed without kana or CJK |
+| --- | ---: | ---: | ---: | ---: |
+| Character names | 971 | 4 | 16 | 951 |
+| Character class names | 4,710 | 12 | 117 | 4,566 |
+| Story titles | 3,414 | 4 | 64 | 3,343 |
+| Character dialogue | 1,130 | 0 | 0 | 1,130 |
+| Main dialogue | 60,586 | 73 | 21,494 | 37,241 |
+
+These columns show selected categories. Main dialogue also had 1,480 blank source fields, 216 unchanged fields without CJK, 67 changed fields retaining CJK and 15 nonempty source fields paired with blank translations. Comparisons ignore leading and trailing whitespace. A changed value does not prove a correct translation. The five reviewed fields do not represent all UI text. The review CSV includes IDs and reasons only.
+
+See the [review list](.local/translation_review.csv), [complete counts](.local/translation_summary.json) and [relationship checks](.local/relationships.json).
+
+### Running the tracker
+
+The [live report](.local/tracking/report.md) and [table inventory](.local/tracking/tables.csv) update after each successful pass. The [latest attempt](.local/tracking/latest.json) records UTC time, deadline, process ID and any scan error. The history is stored in .local/tracking/history.jsonl. These are local files, excluded from Git. A stopped emulator cannot supply new data. If the count stops moving, check the game's download screen. The tracker never taps buttons or starts LDPlayer.
+
+The tracker reuses the local catalog when its digest matches the device, checks the on-device SHA-256 of previously parsed bundles and retries changed or incomplete tables. It samples the cache over several seconds while the game may still be writing. "Matched" only compares path and size for the full catalog. For inspected tables, transfer hashes check consistency with local files. They do not authenticate a publisher.
+
+The tracker processes all available master tables, the two Japanese text bundles and a reference set of 20 historical schemas and six translator tables. Historical comparisons use the union of row keys in DataList. ID counts exclude duplicates and non-integer IDs, which are counted separately. The script check marks kana or CJK ideographs for review. It cannot judge accuracy. The tracker saves schema and count summaries only.
+
+For a fresh setup, run the commands below under **Refresh after downloading** first. Then run these commands from PowerShell for an initial comparison. Only the first uses GitHub.
+
+~~~powershell
+python coverage_refs.py
+.local/venv/Scripts/python.exe track.py
+~~~
+
+For an extended run, use `--hours 48 --seconds 120` on the tracker. Run only one tracker per checkout. It stops when all listed sizes match and all masters have parsed, or at the time limit. An in-progress pass can finish after the deadline. Creating an empty file named .local/tracking/stop requests a stop before the next pass. Remove that marker before restarting. The worker does not survive a reboot. The standalone inventory and Unity reports are separate dated snapshots.
+
+## Initial findings before downloading the master tables
 
 The foreground activity was jp.cloverlab.OverrideUnityActivity under com.disgaearpg.forwardworks. The base APK's Unity BuildSettings lists Unity 2022.3.62f2 and 70 scenes, including gacha_scene, gacha_ef_scene, tutorial_select_characters_scene and battle_scene. The ARM64 split includes libunity.so and libil2cpp.so.
 
@@ -32,7 +75,7 @@ Run from the project root in PowerShell. The local environment and reference lis
 python inventory.py
 .local/venv/Scripts/python.exe unity_report.py disgaea-rpg-jp-4-6-4.xapk
 python compare_fields.py
-python -m unittest -q
+.local/venv/Scripts/python.exe -m unittest -q
 ~~~
 
 Run each step after the previous one succeeds. The last comparison reads selected GitHub JSON files via curl.exe and saves field summaries only. The two capture scripts accept --index and --ld. Use the same instance for both. The Unity report samples selected tables, compares the first DataList row's keys via compare_fields.py and accepts an alternate list with --tables. A missing entry means the inventory did not find a complete file at that path. Run python inventory.py --offline to regenerate CSV files without the emulator.
