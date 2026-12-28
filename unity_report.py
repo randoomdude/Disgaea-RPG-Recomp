@@ -23,21 +23,29 @@ def build_info(xapk):
     return {"unity": build.m_Version, "scenes": build.scenes}
 
 
-def manifest_info(data, catalog):
+def manifest_entries(data):
     env = UnityPy.load(data)
     tree = next(o for o in env.objects if o.type.name == "AssetBundleManifest").read_typetree()
     names = dict(tree["AssetBundleNames"])
     infos = dict(tree["AssetBundleInfos"])
+    if names.keys() != infos.keys() or len(set(names.values())) != len(names):
+        raise ValueError("Inconsistent Unity manifest")
+    for key, info in infos.items():
+        value = info["AssetBundleHash"]
+        digest = bytes(value[f"bytes[{i}]"] for i in range(16)).hex()
+        yield names[key], digest, [names[dep] for dep in info["AssetBundleDependencies"]]
+
+
+def manifest_info(data, catalog):
     hashes = {}
     with (OUT / "dependencies.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(["bundle", "dependency"])
         edges = 0
-        for key, info in infos.items():
-            value = info["AssetBundleHash"]
-            hashes[names[key]] = bytes(value[f"bytes[{i}]"] for i in range(16)).hex()
-            for dep in info["AssetBundleDependencies"]:
-                writer.writerow([names[key], names[dep]])
+        for name, digest, deps in manifest_entries(data):
+            hashes[name] = digest
+            for dep in deps:
+                writer.writerow([name, dep])
                 edges += 1
     return {"manifest_entries": len(hashes), "dependencies": edges,
             "catalog_only": sorted(catalog.keys() - hashes.keys()),

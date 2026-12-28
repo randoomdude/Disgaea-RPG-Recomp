@@ -1,5 +1,9 @@
 # Disgaea RPG JP 4.6.4 inspection
 
+The finished download is available for [offline research](OFFLINE.md). Use the
+[database catalog](.local/database/catalog.md) and [relationship guide](.local/database/relationships.md)
+for the completed snapshot. The earlier inventory below describes the live download at different stages.
+
 Inspection of LDPlayer 11 instance 0 on 2026-12-27. The tools use the local LDPlayer command interface for read-only checks. During the download I confirmed the game's 6.919 GB additional-data prompt once. The game writes its own downloads. The tools do not change ADB settings, account files or game binaries. No traffic or process memory was captured.
 
 ## Continuing the inspection
