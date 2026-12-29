@@ -1,16 +1,50 @@
 """Calculate measured progress on the pinned DMM 4.6.4 snapshot."""
+from collections import defaultdict
+from functools import lru_cache
 import json
 import sqlite3
 
 from asset_index import DEST
 from compare_dmm import OUT, write_csv
+from metadata_extract import DEFAULT_DATA, Metadata
 from snapshot import sha
 
 
-def callback_map(db):
-    """Only report a name match. An overload or successful invocation is not proven."""
+def callback_metadata(db, metadata_hash):
+    raw = (DEFAULT_DATA / 'il2cpp_data/Metadata/global-metadata.dat').read_bytes()
+    if sha(raw) != metadata_hash:
+        raise ValueError('Callback metadata mismatch')
+    meta = Metadata(raw)
     db.execute('ATTACH DATABASE ? AS meta',
                ((OUT / 'extracted/metadata.sqlite3').resolve().as_uri() + '?mode=ro',))
+    return meta
+
+
+def callback_map(db, metadata_hash):
+    """Match names only. inherited_calls counts calls without a direct match."""
+    meta = callback_metadata(db, metadata_hash)
+    ids = defaultdict(list)
+    for idx, name in db.execute('SELECT id,full_name FROM meta.types'):
+        if not 0 <= idx < len(meta.names) or meta.names[idx] != name:
+            raise ValueError(f'Callback type mismatch at index {idx}')
+        ids[name].append(idx)
+
+    @lru_cache(maxsize=None)
+    def declarations(target, method):
+        def count(idx):
+            return db.execute('SELECT count(*) FROM meta.methods WHERE type_id=? AND name=?',
+                              (idx, method)).fetchone()[0]
+
+        # Preserve the full-name join for direct overloads. Only a unique type
+        # identifies a base chain. Never infer a receiver from the method name.
+        matches = ids.get(target, ())
+        direct = sum(count(idx) for idx in matches)
+        inherited = 0
+        if len(matches) == 1:
+            owner, = matches
+            inherited = sum(count(idx) > 0 for idx in meta.chain(owner) if idx != owner)
+        return direct, inherited
+
     rows = []
     for scene, source, field, target, method, calls in db.execute("""
             SELECT s.path, c.class, substr(e.field,1,instr(e.field,'.m_PersistentCalls')-1),
@@ -18,12 +52,28 @@ def callback_map(db):
             FROM events e JOIN components c ON c.scene=e.scene AND c.id=e.source
             JOIN scenes.scenes s ON s.scene=e.scene
             GROUP BY 1,2,3,4,5 ORDER BY 1,2,3,4,5"""):
-        n, = db.execute("""SELECT count(*) FROM meta.types t JOIN meta.methods m ON m.type_id=t.id
-                           WHERE t.full_name=? AND m.name=?""", (target, method)).fetchone()
+        direct, inherited = declarations(target, method)
         rows.append(dict(scene=scene, source=source, event=field, target=target, method=method,
-                         calls=calls, direct_declarations=n))
+                         calls=calls, direct_declarations=direct, inherited_declarations=inherited))
     write_csv(DEST / 'callbacks.csv', rows)
-    return sum(r['calls'] for r in rows if r['direct_declarations'])
+    direct_calls = sum(r['calls'] for r in rows if r['direct_declarations'])
+    inherited_calls = sum(r['calls'] for r in rows
+                          if not r['direct_declarations'] and r['inherited_declarations'])
+    return dict(direct_calls=direct_calls, inherited_calls=inherited_calls,
+                resolved_calls=direct_calls + inherited_calls,
+                null_target_calls=sum(r['calls'] for r in rows if r['target'] is None))
+
+
+def default_counts(checks):
+    # Earlier builds counted numeric defaults only and did not report a total.
+    numeric = checks['numeric_defaults']
+    strings = checks.get('string_defaults', 0)
+    total = checks.get('all_defaults', numeric + strings)
+    if total != numeric + strings:
+        raise ValueError('Gameplay default count mismatch')
+    return dict(numeric_defaults=numeric, string_defaults=strings, all_defaults=total,
+                domain_numeric_defaults=checks.get('domain_numeric_defaults'),
+                legacy_numeric_defaults=checks.get('legacy_numeric_defaults'))
 
 
 def collect():
@@ -32,6 +82,9 @@ def collect():
     decl = json.loads((DEST / 'declarations.json').read_text())
     if (models['metadata'] != code['dmm_metadata_sha256'] or
             sha((DEST / 'csharp/Recovery.dll').read_bytes()) != models['dll_sha256'] or
+            decl.get('metadata') != code['dmm_metadata_sha256'] or
+            decl.get('catalog') != code['dmm_catalog'] or
+            sha((DEST / 'declarations.txt').read_bytes()) != decl.get('declarations_sha256') or
             decl['methods'] != code['methods'] or decl['fields'] != code['fields']):
         raise ValueError('Build or metadata mismatch')
     db = sqlite3.connect(':memory:', uri=True)
@@ -73,7 +126,7 @@ def collect():
                 WHERE assembly='Assembly-CSharp' AND status='decoded'"""),
             links=scalar('count(*) FROM links'),
             event_calls=scalar('count(*) FROM events'),
-            direct_calls=callback_map(db),
+            **callback_map(db, code['dmm_metadata_sha256']),
             **decl,
             **{k: models[k] for k in ('checked', 'classes', 'enums', 'rows', 'bytes')})
         if (out['components'] != code['dmm_behaviours'] or out['scenes'] != code['scenes']
@@ -87,7 +140,21 @@ def collect():
                 raise ValueError('Gameplay build mismatch')
             out['reconstructed_accessors'] = checks['methods']
             out['scalar_accessors'] = checks['scalar_methods']
-            out['numeric_defaults'] = checks['numeric_defaults']
+            out['accessor_types'] = checks['types_covered']
+            out.update(default_counts(checks))
+        media = DEST / 'media_ui_summary.json'
+        if media.exists():
+            report = json.loads(media.read_text())
+            if report['catalog'] != code['dmm_catalog'] or report['errors']:
+                raise ValueError('Media/UI catalog mismatch or extraction errors')
+            ui = report['counts']['ui_programs']
+            out['media_ui'] = {
+                **{k: report[k] for k in ('static_bundles', 'atlas_bundles', 'sprites', 'ui_bundles',
+                                          'ui_controllers', 'battle_controllers',
+                                          'total_controllers_recovered', 'assets_controller_count')},
+                'atlas_textures': report['counts']['atlases']['textures'],
+                **{'ui_' + k: ui[k] for k in ('clips', 'events', 'states', 'transitions')},
+            }
         traces = DEST / 'battle_trace_summary.json'
         if traces.exists():
             report = json.loads(traces.read_text())
