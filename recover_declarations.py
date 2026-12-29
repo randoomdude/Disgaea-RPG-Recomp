@@ -23,6 +23,13 @@ SERIALIZED_TYPES = {
     'UnityEvent': 'UnityEngine.Events.UnityEvent',
 }
 
+ASYNC_BUILDER_RETURNS = {
+    'System.Runtime.CompilerServices.AsyncVoidMethodBuilder': 'System.Void',
+    'System.Runtime.CompilerServices.AsyncTaskMethodBuilder': 'System.Threading.Tasks.Task',
+    'Cysharp.Threading.Tasks.CompilerServices.AsyncUniTaskVoidMethodBuilder':
+        'Cysharp.Threading.Tasks.UniTaskVoid',
+}
+
 
 def named(kind):
     return bool(kind) and not kind.startswith('Type#') and not EXCLUDED.search(kind)
@@ -167,6 +174,28 @@ def event_evidence(meta, evidence, known, events, methods, fields):
                 evidence[index][candidate].add('event accessor')
 
 
+def async_builder(meta, known, index, i, methods):
+    owner = byval_owner(meta, known, index)
+    if owner is None or meta.types[owner][6] >= 0:
+        return None
+    kind = meta.names[owner]
+    expected = ASYNC_BUILDER_RETURNS.get(kind)
+    if not expected or not named(kind):
+        return None
+    t = meta.types[i]
+    match = re.search(r'\+<([^<>]+)>d__[0-9]+$', meta.names[i])
+    if not match or '`' in meta.names[i] or t[6] >= 0 or t[3] not in meta.byval:
+        return None
+    if not {'MoveNext', 'SetStateMachine'} <= {m['name'] for m in methods}:
+        return None
+    # The generated name does not identify an overload. Require every matching
+    # method on the exact enclosing type to return the same concrete type.
+    enclosing = meta.types[meta.byval[t[3]]]
+    returns = {meta.resolve(m[2]) for m in meta.span(meta.methods, enclosing[9], enclosing[16])
+               if meta.string(m[0]) == match[1]}
+    return kind if returns == {expected} else None
+
+
 def field_evidence(meta, db):
     evidence = defaultdict(lambda: defaultdict(set))
     known = sorted(meta.byval)
@@ -195,6 +224,21 @@ def field_evidence(meta, db):
                 enclosing = meta.names[meta.byval[t[3]]]
                 if pos and known[pos - 1] == t[3] and named(enclosing):
                     evidence[index][enclosing].add('closure this')
+            if (name == '<>9' and re.search(r'(?:^|\+)<>c$', meta.names[i])
+                    and '`' not in meta.names[i] and byval_owner(meta, known, index) == i
+                    and named(meta.names[i])):
+                evidence[index][meta.names[i]].add('closure cache')
+            if re.fullmatch(r'(?:<>8__[0-9]+|CS\$<>8__locals[0-9]+)', name):
+                owner = byval_owner(meta, known, index)
+                if (owner is not None and named(meta.names[owner])
+                        and re.search(r'\+<>c__DisplayClass[0-9]+_[0-9]+$', meta.names[owner])
+                        and '`' not in meta.names[owner]
+                        and t[3] >= 0 and meta.types[owner][3] == t[3]):
+                    evidence[index][meta.names[owner]].add('closure display')
+            if name == '<>t__builder':
+                kind = async_builder(meta, known, index, i, methods)
+                if kind:
+                    evidence[index][kind].add('async builder')
             if name == '<>1__state':
                 owner = byval_owner(meta, known, index)
                 if owner is not None and meta.names[owner] == 'System.Int32':

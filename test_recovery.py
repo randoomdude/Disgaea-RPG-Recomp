@@ -79,6 +79,111 @@ class DeclarationTests(unittest.TestCase):
         self.meta.names[6] = 'GameGuard.Hidden'
         self.assertNotIn(901, self.compiler_field('<>4__this', 900))
 
+    def test_closure_cache_requires_non_generic_self(self):
+        self.meta.byval[900] = 5
+        for kind in ('<>c', 'Outer+<>c'):
+            self.meta.names[5] = kind
+            self.assertEqual(self.compiler_field('<>9', 106)[901], {kind: {'closure cache'}})
+        for kind in ('Outer+<>c`1', 'Outer`1+<>c', 'Outer+Other<>c', 'Type#5+<>c'):
+            self.meta.names[5] = kind
+            self.assertNotIn(901, self.compiler_field('<>9', 106))
+        self.meta.names[5] = 'Outer+<>c'
+        self.assertNotIn(901, self.compiler_field('<>9__1_0', 106))
+        self.meta.names[6] = self.meta.names[5]
+        self.meta.byval[900] = 6
+        self.assertNotIn(901, self.compiler_field('<>9', 106))
+
+    def display_owner(self, enclosing=102):
+        self.meta.byval[900] = 6
+        self.meta.names[6] = 'Outer+<>c__DisplayClass12_3'
+        t = self.meta.types[6]
+        self.meta.types[6] = (*t[:3], enclosing, *t[4:])
+
+    def test_closure_display_requires_exact_enclosing_type(self):
+        self.display_owner()
+        for name in ('<>8__1', 'CS$<>8__locals23'):
+            self.assertEqual(self.compiler_field(name, 102)[901],
+                             {self.meta.names[6]: {'closure display'}})
+            self.assertNotIn(901, self.compiler_field(name, 103))
+            self.assertNotIn(901, self.compiler_field(name, -1))
+        self.display_owner(-1)
+        self.assertNotIn(901, self.compiler_field('<>8__1', -1))
+
+    def test_closure_display_rejects_wrong_owner_generics_and_near_matches(self):
+        self.display_owner()
+        for name in ('<>8__', 'CS$<>8__locals1x', 'other<>8__1'):
+            self.assertNotIn(901, self.compiler_field(name, 102))
+        self.meta.byval[900] = 5
+        self.assertNotIn(901, self.compiler_field('<>8__1', 102))
+        self.meta.byval[900] = 6
+        for kind in ('Outer+<>c__DisplayClass`1', 'Outer+<>c__DisplayClass12_3`1',
+                     'Outer`1+<>c__DisplayClass12_3', 'Outer+<>c__DisplayClass12'):
+            self.meta.names[6] = kind
+            self.assertNotIn(901, self.compiler_field('<>8__1', 102))
+
+    def test_excluded_closures_do_not_vote_or_leak(self):
+        self.display_owner()
+        self.meta.names[6] = 'AppGuard.Hidden+<>c__DisplayClass12_3'
+        evidence = self.compiler_field('CS$<>8__locals1', 102)
+        self.assertNotIn(901, evidence)
+        with tempfile.TemporaryDirectory() as directory, patch('recover_declarations.DEST', Path(directory)):
+            export(self.meta, evidence)
+            for filename in ('field_evidence.csv', 'declarations.txt'):
+                self.assertNotRegex((Path(directory) / filename).read_text(encoding='utf-8-sig'), EXCLUDED)
+            self.assertIn('Type#901 inherited;', (Path(directory) / 'declarations.txt').read_text())
+        self.meta.names[5] = 'GameGuard.Hidden+<>c'
+        self.meta.byval[900] = 5
+        self.assertNotIn(901, self.compiler_field('<>9', 102))
+
+    def builder_votes(self, methods=('MoveNext', 'SetStateMachine')):
+        members = self.meta.members
+        machine = ([], [], [dict(name=name) for name in methods])
+        with patch.object(self.meta, 'members', side_effect=lambda i: machine if i == 5 else members(i)):
+            return self.compiler_field('<>t__builder', 106)
+
+    def test_async_builder_requires_concrete_owner_and_matching_return(self):
+        self.meta.names[5] = 'Child+<get_Value>d__3'
+        self.meta.byval[900] = 1
+        for kind, result in (
+            ('System.Runtime.CompilerServices.AsyncVoidMethodBuilder', 'System.Void'),
+            ('System.Runtime.CompilerServices.AsyncTaskMethodBuilder', 'System.Threading.Tasks.Task'),
+            ('Cysharp.Threading.Tasks.CompilerServices.AsyncUniTaskVoidMethodBuilder',
+             'Cysharp.Threading.Tasks.UniTaskVoid'),
+        ):
+            with self.subTest(kind=kind):
+                self.meta.names[1], self.meta.names[0] = kind, result
+                self.assertEqual(self.builder_votes()[901], {kind: {'async builder'}})
+                self.assertNotIn(901, self.builder_votes(('MoveNext',)))
+                self.meta.names[1] = kind + '`1'
+                self.assertNotIn(901, self.builder_votes())
+                self.meta.names[1] = kind
+                self.meta.names[0] = result + '`1'
+                self.assertNotIn(901, self.builder_votes())
+
+    def test_async_builder_rejects_ambiguous_overloads_and_non_machines(self):
+        self.meta.byval[900] = 1
+        self.meta.names[1] = 'System.Runtime.CompilerServices.AsyncTaskMethodBuilder'
+        self.meta.names[0] = 'System.Threading.Tasks.Task'
+        for kind in ('Child', 'Child+<get_Value>d__3`1', 'Child+<Other>d__1'):
+            self.meta.names[5] = kind
+            self.assertNotIn(901, self.builder_votes())
+        self.meta.names[5] = 'Child+<get_Value>d__3'
+        getter, setter = self.meta.methods
+        self.meta.methods[1] = (getter[0], *setter[1:])
+        self.assertNotIn(901, self.builder_votes())
+
+    def test_compiler_regexes_reject_non_ascii_digits(self):
+        self.display_owner()
+        for name in ('<>8__\u0661', 'CS$<>8__locals\u0661'):
+            self.assertNotIn(901, self.compiler_field(name, 102))
+        self.meta.names[6] = 'Outer+<>c__DisplayClass\u0661_\u0661'
+        self.assertNotIn(901, self.compiler_field('<>8__1', 102))
+        self.meta.byval[900] = 1
+        self.meta.names[1] = 'System.Runtime.CompilerServices.AsyncTaskMethodBuilder'
+        self.meta.names[0] = 'System.Threading.Tasks.Task'
+        self.meta.names[5] = 'Child+<get_Value>d__\u0661'
+        self.assertNotIn(901, self.builder_votes())
+
     def test_state_machine_requires_int32_group(self):
         self.assertEqual(self.compiler_field('<>1__state', -1)[901],
                          {'System.Int32': {'state machine state'}})
@@ -353,7 +458,8 @@ class ProgressTests(unittest.TestCase):
                     CREATE VIEW bindings AS SELECT b.*, s.assembly, s.class, 1 AS same_layout
                         FROM behaviours b LEFT JOIN scripts s ON 0;
                 """)
-                assets_db.executemany('INSERT INTO bundles VALUES(?, 0)', ((f'b{i}',) for i in range(57040)))
+                assets_db.executemany('INSERT INTO bundles VALUES(?, 0)',
+                                      [('sounds/bgm/b0',), *((f'b{i}',) for i in range(1, 57040))])
                 assets_db.commit()
             finally:
                 assets_db.close()
@@ -379,31 +485,53 @@ class ProgressTests(unittest.TestCase):
                              unverified_hash=0, game_components=1, game_decoded=1, ui_event_components=0,
                              event_calls=0, direct_calls=0, inherited_calls=0, resolved_calls=0,
                              null_target_calls=0, unmatched_non_null_calls=0)
+            base_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4', errors=[], files=1,
+                           total_objects=2, monoscripts=1, runtime_init=0, scripting_assemblies=1,
+                           components=1, decoded=1, header_only=0, missing_layout=0, unverified_hash=0,
+                           excluded=0, game_components=1, game_decoded=1, event_calls=0, direct_calls=0,
+                           inherited_calls=0, resolved_calls=0, null_target_calls=0,
+                           unmatched_non_null_calls=0, sprites=0, textures=0, shaders=0, clips=0,
+                           animation_events=0, controllers=0, parameters=0, states=0, transitions=0)
+            av_ok = dict(catalog='catalog', version='4.6.4', errors=[], sound_bundles=1,
+                         streaming_sound_files=1, acf_tables=0, acf_rows=0, sheets=1,
+                         bundle_sheets=1, streaming_sheets=0, cues=1, waveforms=1,
+                         unencrypted_hca=1, encrypted_hca=0, other_waveforms=0, anomalies=0,
+                         table_counts=dict(waveforms=1, crosswalk=1),
+                         crosswalk=dict(total_rows=1, matched=1, missing=0),
+                         usm=dict(chunk_count=1, size=32, aligned=1, status='ok'))
+            defaults = (
+                ('ui_trace_summary.json', ui_ok, 'UI trace catalog/metadata mismatch or errors'),
+                ('prefab_summary.json', prefab_ok, 'Prefab recovery catalog/metadata mismatch or errors'),
+                ('base_assets_summary.json', base_ok, 'Base assets catalog/metadata mismatch or errors'),
+                ('audio_video_summary.json', av_ok, 'Audio/video catalog mismatch or errors'),
+            )
             with patch('recovery_progress.DEST', base), patch('recovery_progress.OUT', base), \
                     patch('recovery_progress.callback_map',
                           return_value=dict(direct_calls=0, inherited_calls=0, resolved_calls=0,
                                             null_target_calls=0)):
-                (base / 'ui_trace_summary.json').write_text(json.dumps(ui_ok))
-                (base / 'prefab_summary.json').write_text(json.dumps(prefab_ok))
+                for fn, good, _ in defaults:
+                    (base / fn).write_text(json.dumps(good))
                 result = collect()
                 self.assertIs(type(result['prefabs']), int)
                 self.assertEqual(result['prefabs'], 0)
                 self.assertIsInstance(result['prefab_recovery'], dict)
                 self.assertEqual(result['prefab_recovery']['bundles'], 1)
                 self.assertEqual(result['ui_traces']['unsupported_attempts'], 2)
+                self.assertEqual(result['base_assets']['files'], 1)
+                self.assertEqual(result['audio_video']['waveforms'], 1)
+                self.assertEqual(result['audio_video']['crosswalk_matched'], 1)
+                self.assertEqual(result['audio_video']['usm_status'], 'ok')
 
-                for name, good, regex in (
-                    ('ui_trace_summary.json', ui_ok, 'UI trace catalog/metadata mismatch or errors'),
-                    ('prefab_summary.json', prefab_ok, 'Prefab recovery catalog/metadata mismatch or errors'),
-                ):
+                for name, good, regex in defaults:
                     bad_cases = [
                         {**good, 'catalog': 'stale'},
-                        {**good, 'metadata': 'stale'},
                         {**good, 'errors': ['boom']},
                         {**good, 'errors': 0},
                         {**good, 'errors': None},
                         {k: v for k, v in good.items() if k != 'errors'},
                     ]
+                    if 'metadata' in good:
+                        bad_cases.append({**good, 'metadata': 'stale'})
                     if name == 'ui_trace_summary.json':
                         bad_cases.extend([
                             {k: v for k, v in good.items() if k != 'unsupported_reasons'},
@@ -412,9 +540,43 @@ class ProgressTests(unittest.TestCase):
                             {**good, 'unsupported_reasons': {'x': -1}},
                             {**good, 'unsupported_reasons': {'x': '1'}},
                         ])
+                    if name == 'base_assets_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {k: v for k, v in good.items() if k != 'excluded'},
+                            {**good, 'files': True},
+                            {**good, 'decoded': -1},
+                            {**good, 'decoded': '1'},
+                            {**good, 'decoded': 0},
+                            {**good, 'game_decoded': 2},
+                            {**good, 'event_calls': 1},
+                            {**good, 'resolved_calls': 1},
+                        ])
+                    if name == 'audio_video_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'sound_bundles': 2},
+                            {**good, 'sheets': 2},
+                            {**good, 'waveforms': 2},
+                            {**good, 'unencrypted_hca': 0},
+                            {**good, 'sheets': True},
+                            {k: v for k, v in good.items() if k != 'cues'},
+                            {k: v for k, v in good.items() if k != 'crosswalk'},
+                            {**good, 'crosswalk': []},
+                            {**good, 'crosswalk': {'total_rows': 2, 'matched': 1, 'missing': 0}},
+                            {k: v for k, v in good.items() if k != 'usm'},
+                            {**good, 'usm': []},
+                            {**good, 'usm': {**good['usm'], 'status': 'error'}},
+                            {**good, 'usm': {**good['usm'], 'aligned': True}},
+                            {**good, 'usm': {**good['usm'], 'aligned': 2}},
+                            {k: v for k, v in good.items() if k != 'table_counts'},
+                            {**good, 'table_counts': {}},
+                            {**good, 'table_counts': {'waveforms': '1', 'crosswalk': 1}},
+                            {**good, 'table_counts': {'waveforms': 1, 'crosswalk': 2}},
+                        ])
                     for idx, payload_bad in enumerate(bad_cases):
-                        (base / 'ui_trace_summary.json').write_text(json.dumps(ui_ok))
-                        (base / 'prefab_summary.json').write_text(json.dumps(prefab_ok))
+                        for fn, ok_obj, _ in defaults:
+                            (base / fn).write_text(json.dumps(ok_obj))
                         (base / name).write_text(json.dumps(payload_bad))
                         with self.subTest(file=name, case=idx), self.assertRaisesRegex(ValueError, regex):
                             collect()
