@@ -64,6 +64,14 @@ def callback_map(db, metadata_hash):
                 null_target_calls=sum(r['calls'] for r in rows if r['target'] is None))
 
 
+def _require_nonneg_int(mapping, key, message):
+    if (not isinstance(mapping, dict) or key not in mapping
+            or not isinstance(mapping[key], int) or isinstance(mapping[key], bool)
+            or mapping[key] < 0):
+        raise ValueError(message)
+    return mapping[key]
+
+
 def default_counts(checks):
     # Earlier builds counted numeric defaults only and did not report a total.
     numeric = checks['numeric_defaults']
@@ -192,6 +200,84 @@ def collect():
                            'event_calls', 'direct_calls', 'inherited_calls', 'resolved_calls',
                            'null_target_calls', 'unmatched_non_null_calls')
             out['prefab_recovery'] = {k: report[k] for k in prefab_keys}
+        base_assets = DEST / 'base_assets_summary.json'
+        if base_assets.exists():
+            report = json.loads(base_assets.read_text())
+            msg = 'Base assets catalog/metadata mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            base_keys = ('files', 'total_objects', 'monoscripts', 'runtime_init',
+                         'scripting_assemblies', 'components', 'decoded', 'header_only',
+                         'missing_layout', 'unverified_hash', 'excluded', 'game_components',
+                         'game_decoded', 'event_calls', 'direct_calls', 'inherited_calls',
+                         'resolved_calls', 'null_target_calls', 'unmatched_non_null_calls',
+                         'sprites', 'textures', 'shaders', 'clips', 'animation_events',
+                         'controllers', 'parameters', 'states', 'transitions')
+            ba = {k: _require_nonneg_int(report, k, msg) for k in base_keys}
+            if (ba['decoded'] + ba['header_only'] + ba['missing_layout']
+                    + ba['unverified_hash'] + ba['excluded'] != ba['components']
+                    or ba['game_decoded'] > ba['game_components']
+                    or ba['game_components'] > ba['components']
+                    or ba['direct_calls'] + ba['inherited_calls'] != ba['resolved_calls']
+                    or ba['resolved_calls'] + ba['null_target_calls']
+                    + ba['unmatched_non_null_calls'] != ba['event_calls']):
+                raise ValueError(msg)
+            out['base_assets'] = ba
+        audio_video = DEST / 'audio_video_summary.json'
+        if audio_video.exists():
+            report = json.loads(audio_video.read_text())
+            msg = 'Audio/video catalog mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            crosswalk = report.get('crosswalk')
+            usm = report.get('usm')
+            table_counts = report.get('table_counts')
+            if (not isinstance(crosswalk, dict)
+                    or not isinstance(usm, dict)
+                    or not isinstance(table_counts, dict)):
+                raise ValueError(msg)
+            av_keys = ('sound_bundles', 'streaming_sound_files', 'acf_tables', 'acf_rows',
+                       'sheets', 'bundle_sheets', 'streaming_sheets', 'cues',
+                       'unencrypted_hca', 'encrypted_hca', 'other_waveforms', 'anomalies')
+            av = {k: _require_nonneg_int(report, k, msg) for k in av_keys}
+            waveforms = _require_nonneg_int(table_counts, 'waveforms', msg)
+            if 'waveforms' in report and _require_nonneg_int(report, 'waveforms', msg) != waveforms:
+                raise ValueError(msg)
+            cw_table = _require_nonneg_int(table_counts, 'crosswalk', msg)
+            cw_total = _require_nonneg_int(crosswalk, 'total_rows', msg)
+            cw_matched = _require_nonneg_int(crosswalk, 'matched', msg)
+            cw_missing = _require_nonneg_int(crosswalk, 'missing', msg)
+            usm_chunks = _require_nonneg_int(usm, 'chunk_count', msg)
+            usm_size = _require_nonneg_int(usm, 'size', msg)
+            usm_aligned = _require_nonneg_int(usm, 'aligned', msg)
+            usm_status = usm.get('status')
+            sound_expected = scalar("count(*) FROM bundles WHERE bundle LIKE 'sounds/%'")
+            if (av['sound_bundles'] != sound_expected
+                    or av['sheets'] != av['bundle_sheets'] + av['streaming_sheets']
+                    or av['unencrypted_hca'] + av['encrypted_hca'] + av['other_waveforms'] != waveforms
+                    or cw_matched + cw_missing != cw_total
+                    or cw_total != cw_table
+                    or usm_aligned not in (0, 1)
+                    or usm_status != 'ok'):
+                raise ValueError(msg)
+            out['audio_video'] = {
+                **av,
+                'waveforms': waveforms,
+                'crosswalk_total': cw_total,
+                'crosswalk_matched': cw_matched,
+                'crosswalk_missing': cw_missing,
+                'usm_chunks': usm_chunks,
+                'usm_size': usm_size,
+                'usm_aligned': usm_aligned,
+                'usm_status': usm_status,
+            }
         return out
     finally:
         db.close()
