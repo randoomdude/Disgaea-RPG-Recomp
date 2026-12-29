@@ -17,7 +17,19 @@ Snapshot as of December 28, 2026. This project tracks two separate efforts: a pl
 | **Phase 4 — Character Progression & Town Facilities** | Complete | 4-tab Roster progression (`progression_ui.js`: Train/Rebirth, Awakening/NE Retrofit, Mana/Weapon Mastery, Skill Loadout/Leveling), 7-tab Town hub (`town_ui.js`: Presents, Rosen Queen Shop, Gear & Innocents Workshop, Hospital, Dark Assembly, Home Customization, Codex), and 3-tab Story Viewer (Stage Stories, Character Stories, Memories) |
 | **Phase 5 — Endgame Modes & Battle Hub** | Complete | 4-mode Battle Hub (`endgame_ui.js`: Stages, Campaign & Dark Gates browser across 593 episodes / 20,876 stages with Gate Key unlocks, 140-floor Overlord's Tower, 100-floor Item World with Resident Innocents & Item General/King/God Boss Chests), unified session Resume & Quick Preview across `battle_type` 1/2/3 |
 
-Verified checks: **299 / 299** Python tests (19 modules) and **149 / 149** JavaScript tests (6 suites) passing; `0` external `http(s)://` literals and `0` `innerHTML` in `client/`; `MasterData` startup ~`0.13s`.
+Verified checks: **299 / 299** Python tests (19 modules) and **152 / 152** JavaScript tests (6 suites) passing; `0` external `http(s)://` literals and `0` `innerHTML` in `client/`; `MasterData` startup ~`0.13s`.
+
+## Screenshots
+
+Captured in **SVG placeholder fallback mode** (`assets_available: false`) so no proprietary game artwork is included in this repository.
+
+| Home | Interactive Battle (`p3.5`) |
+| --- | --- |
+| ![Home screen](docs/screenshots/home.png) | ![Interactive Battle Hub](docs/screenshots/battle.png) |
+
+| Overlord's Tower (140 Floors) | Town — Dark Assembly |
+| --- | --- |
+| ![Overlord's Tower](docs/screenshots/tower.png) | ![Town Dark Assembly](docs/screenshots/town.png) |
 
 ### DMM 4.6.4 reverse-engineering & recovery audit
 
@@ -113,5 +125,9 @@ See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11
 
 Only live capture and the original inspection tools need a game installation. The XAPK,
 reference caches, archives and generated reports stay outside Git. The tracker runs once by default.
+
+## License
+
+This project's original code, client, server, tools, tests, and documentation are released under the [MIT License](LICENSE). Proprietary game data, binaries, audio, and artwork from *Disgaea RPG* are **not** included and remain the property of their respective copyright holders.
 
 Created in [T3 Code](https://t3.codes).
