@@ -44,8 +44,10 @@
     // A refresh from the parent can replace the current rows while a write is pending.
     function action(label, method, params, success, disabled = false, confirm, attrs) {
       const token = generation;
+      // Quantity and socket selection can change while the request is in flight.
+      const blocked = typeof disabled === 'function' ? disabled : () => disabled;
       return button(label, async btn => {
-        if (busy || !current(token)) return;
+        if (busy || !current(token) || blocked()) return;
         busy = true;
         btn.disabled = true;
         try {
@@ -63,9 +65,9 @@
           if (!destroyed) toast?.(errorText(error), 'err');
         } finally {
           busy = false;
-          if (current(token)) btn.disabled = false;
+          if (current(token)) btn.disabled = blocked();
         }
-      }, disabled, attrs);
+      }, blocked(), attrs);
     }
 
     function reward(p) {
@@ -123,12 +125,12 @@
         'aria-label': 'Quantity for ' + entry.name, on: { input: validate, change: validate }
       });
       const buy = action('Buy', 'shop/buy', () => ({ kind, id: entry.id, num: Number(quantity.value) }),
-        'Purchase complete');
-      function validate() {
+        'Purchase complete', invalid);
+      function invalid() {
         const n = Number(quantity.value);
-        buy.disabled = !Number.isInteger(n) || n < 1 || n > max || entry.price * n > hl;
+        return !Number.isInteger(n) || n < 1 || n > max || entry.price * n > hl;
       }
-      validate();
+      function validate() { buy.disabled = invalid(); }
       return row(icon(item ? 'item' : 'equipment', entry),
         info(entry.name, div('detail', item ? entry.description : 'Rank ' + entry.item_rank + ' · ' + stats(entry))),
         badge(entry.price + ' HL'), quantity, buy);
@@ -159,15 +161,16 @@
       const title = name('innocents', i.m_innocent_id, 'Innocent') + ' #' + i.id;
       const ids = { t_innocent_ids: [i.id] };
       const selected = () => gear.find(g => g.key === select.value);
+      const unavailable = () => locked || !selected()?.slot;
       const select = h('select', {
         class: 'town-target', 'aria-label': 'Socket target for ' + title, disabled: locked || !gear.length,
-        on: { change: () => { socket.disabled = locked || !selected()?.slot; } }
+        on: { change: () => { socket.disabled = unavailable(); } }
       }, gear.map(g => h('option', { value: g.key }, g.title + (g.slot ? '' : ' (Full)'))));
       select.value = gear.find(g => g.slot)?.key || gear[0]?.key || '';
       const socket = action('Socket', 'innocent/replace', () => {
         const g = selected();
         return { change_innocent_list: [{ t_innocent_id: i.id, place: g.place, place_id: g.item.id, place_no: g.slot }] };
-      }, 'Innocent socketed', locked || !selected()?.slot);
+      }, 'Innocent socketed', unavailable);
       const location = i.place_id > 0
         ? (i.place % 2 ? 'Weapon' : 'Armor') + ' #' + i.place_id + ' · Slot ' + i.place_no : 'Warehouse';
       return row(info(title, div('detail', 'Rank ' + i.effect_rank + ' · Effects ' + String(i.effect_values ?? '—')),

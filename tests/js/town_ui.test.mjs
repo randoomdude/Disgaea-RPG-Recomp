@@ -164,18 +164,70 @@ test('writes are single-flight, await parent updates, and stop after destroy', a
 
 test('failed loads can retry and failed actions unlock without reporting success', async () => {
   let fail = true;
-  const { root, notices, updates } = setup('presents', {
+  const gifts = [gift(5)];
+  const { root, notices, updates, ui } = setup('presents', {
     'present/index': () => {
       if (fail) throw new Error('Cannot load');
-      return { t_presents: [gift(5)] };
+      return { t_presents: gifts };
     },
     'present/receive': () => Promise.reject(new Error('Cannot claim'))
   });
   fail = false;
   await root.click('Retry');
   assert.ok(root.button('Claim All').disabled);
-  assert.deepEqual(notices, [['Cannot load', 'err']]);
+  gifts.push(gift(1));
+  await ui.refresh();
+  await root.row('Potion').click('Claim');
+  assert.equal(root.row('Potion').button('Claim').disabled, false);
+  assert.deepEqual(notices, [['Cannot load', 'err'], ['Cannot claim', 'err']]);
   assert.equal(updates.length, 0);
+});
+
+test('a parent refresh after a write replaces the inventory without a duplicate request', async () => {
+  const { root, ui, calls } = setup('shop', { 'shop/index': shop }, { weapons: [weapon(1)] }, {
+    confirmModal: async () => true,
+    onUpdated: async () => ui.refresh({ weapons: [] })
+  });
+  await root.click('Sell Gear');
+  const before = calls.length;
+  await root.click('Sell');
+  assert.doesNotMatch(root.text, /Blade/);
+  assert.match(root.text, /No matching gear/);
+  assert.deepEqual(calls.slice(before), [
+    ['shop/sell_gear', { kind: 'weapon', ids: [1] }], ['shop/index', { q: '', limit: 200 }]
+  ]);
+});
+
+test('a delayed sale confirmation cannot sell gear after leaving the tab', async () => {
+  const confirmation = Promise.withResolvers();
+  const { root, writes } = setup('shop', { 'shop/index': shop }, { weapons: [weapon(1)] }, {
+    confirmModal: () => confirmation.promise
+  });
+  await root.click('Sell Gear');
+  const pending = root.button('Sell').on.click();
+  await root.click('Gear & Innocents');
+  confirmation.resolve(true);
+  await pending;
+  assert.deepEqual(writes(), []);
+  assert.match(root.text, /Innocent Warehouse/);
+});
+
+test('a failed purchase preserves the current quantity and balance checks', async () => {
+  const purchase = Promise.withResolvers();
+  const { root, writes } = setup('shop', { 'shop/index': shop, 'shop/buy': purchase.promise });
+  await tick();
+  const pending = root.button('Buy').on.click();
+  const qty = root.input('number');
+  qty.value = '6';
+  qty.on.input();
+  purchase.reject(new Error('Sale ended'));
+  await pending;
+  assert.ok(root.button('Buy').disabled);
+  await root.button('Buy').on.click();
+  assert.equal(writes().length, 1);
+  qty.value = '1';
+  qty.on.input();
+  assert.equal(root.button('Buy').disabled, false);
 });
 
 test('shop search keeps focus, ignores old results and enforces quantities and balance', async () => {
@@ -324,6 +376,8 @@ test('assembly recharge, repeatable and one-time bills, bribes and senator resul
   assert.ok(root.row('Bigger shop').button('Propose').disabled);
   assert.ok(root.row('More AP').button('Propose + Bribe').disabled);
   assert.ok(root.row('New BG').button('Propose').disabled);
+  assert.ok(root.row('New BG').button('Propose + Bribe').disabled);
+  assert.match(root.row('New BG').text, /Unlocked/);
   assert.ok(!root.button('Recharge Points').disabled);
   await root.click('Recharge Points');
   await root.row('Boost').click('Propose');
