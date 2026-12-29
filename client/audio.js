@@ -834,22 +834,29 @@
         else if (battleEvent.kind === 'lose') playSe('jingle_lose');
         break;
 
+      case 'lift':
+      case 'unlift':
+      case 'tower_dissolve':
+        break;
+
       case 'command': {
-        if (battleEvent.kind === 'guard') break;
+        if (['guard', 'lift', 'unlift', 'tower_dissolve'].includes(battleEvent.kind)) break;
         var cmdUnit = resolveUnit(battleEvent.actor, c);
         if (!isPlayerUnit(cmdUnit, battleEvent.actor, c)) break;
         var cmdDir = resolveVoiceDir(cmdUnit, c);
-        if (!cmdDir) break;
 
         var isNormal = battleEvent.kind === 'attack'
+          || battleEvent.kind === 'tower'
           || battleEvent.kind === 'normal'
           || (battleEvent.commandId === null || battleEvent.commandId === undefined)
             && battleEvent.kind !== 'skill'
             && battleEvent.kind !== 'magic';
 
         if (isNormal) {
-          playVoice('battle', cmdDir, 'voice_attack');
+          if (cmdDir) playVoice('battle', cmdDir, 'voice_attack');
           playSe('se_a_0100');
+        } else if (!cmdDir) {
+          break;
         } else if (battleEvent.category === 2 || battleEvent.commandCategory === 2 || battleEvent.kind === 'magic') {
           playVoice('battle', cmdDir, 'voice_magic');
         } else if (typeof battleEvent.slot === 'number' && battleEvent.slot >= 1 && battleEvent.slot <= 4) {

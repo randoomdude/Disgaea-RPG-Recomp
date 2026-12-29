@@ -3,11 +3,16 @@
 
   const saveKey = sid => 'dgr.battle.v1.' + sid;
   const speedKey = 'dgr.battle.speed';
+  const commandLabels = {
+    attack: 'Attack', tower: 'Tower Attack', team: 'Team Attack',
+    lift: 'Lift', unlift: 'Put Down', guard: 'Guard'
+  };
   const elements = ['🔥', '💧', '🍃', '⭐'];
   const signed = n => (n > 0 ? '+' : '') + n;
   const pretty = value => String(value).replaceAll('_', ' ');
   const compact = new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 });
   const number = n => n >= 1000000 ? compact.format(n) : String(n);
+  const hitAmount = e => Number.isFinite(e.amount) ? Math.max(0, e.amount) : 0;
 
   function read(key) {
     try { return localStorage.getItem(key); } catch (_) { return null; }
@@ -184,9 +189,9 @@
         if (bossWave && !audio.onEvent) bossMusic();
       }
       if (ev.t === 'command' && ev.kind === 'skill') {
-        const skills = partyByUid[ev.actor]?.commands || [];
-        ev = { ...ev, category: payload.commands[ev.commandId]?.category,
-          slot: 1 + skills.findIndex(c => (c?.id ?? c?.[0] ?? c) === ev.commandId) };
+        const skills = partyByUid[ev.actor]?.commands;
+        ev = { ...ev, category: payload.commands?.[ev.commandId]?.category,
+          slot: Array.isArray(skills) ? 1 + skills.findIndex(c => (c?.id ?? c?.[0] ?? c) === ev.commandId) : 0 };
       }
       audio.onEvent?.(ev, { stage, partyByUid, unitsByUid: partyByUid, bossWave, playResultBgm: false });
     }
@@ -233,23 +238,31 @@
       const hp = meter('HP', unit.maxHp, unit.hp);
       const sp = ally && meter('SP', sim.rules.maxSp, unit.sp ?? sim.rules.initSp);
       const chips = span('chips');
+      const carrying = Array.isArray(unit.carrying) && unit.carrying.length > 0;
+      const carried = !!(unit.carried || unit.carriedBy);
+      btn.classList.toggle('bui-is-carrying', carrying);
+      btn.classList.toggle('bui-is-carried', carried);
+      if (carrying) chips.append(span('chip bui-tower', 'Tower ×' + (1 + unit.carrying.length)));
+      if (carried) chips.append(span('chip bui-carried', 'Lifted'));
       if (unit.guard) chips.append(span('chip bui-good', 'Guard'));
       for (const b of unit.buffs || []) {
         const text = pretty(b.param).toUpperCase() + ' ' + signed(b.value) + '%';
         chips.append(span('chip ' + (b.value > 0 ? 'bui-good' : 'bui-bad'), text,
           text + (b.turns ? ' · ' + b.turns + ' turns' : '')));
       }
-      for (const a of unit.ailments || []) chips.append(span('chip bui-bad', pretty(a.kind) + ' ' + a.turns));
+      if (Array.isArray(unit.ailments)) for (const a of unit.ailments) {
+        if (a?.kind != null) chips.append(span('chip bui-bad', pretty(a.kind) + ' ' + (a.turns ?? '')));
+      }
       if (!ally) elements.forEach((symbol, i) => {
         if (unit.attr?.[i] < 0) chips.append(span('weak', symbol, 'Resistance ' + unit.attr[i] + '%'));
       });
       btn.append(portrait(uid), span('name', name(uid)), hp.node);
       if (sp) btn.append(sp.node);
-      if (row.enemy_type === 2) btn.append(span('boss', 'Boss'));
+      if (row?.enemy_type === 2) btn.append(span('boss', 'Boss'));
       btn.append(chips);
       btn.classList.toggle('bui-ko', unit.alive === false);
       btn.disabled = true;
-      tiles.set(uid, { btn, hp, sp });
+      tiles.set(uid, { btn, hp, sp, base: carrying ? uid : unit.carriedBy });
       return btn;
     }
     function drawWave(n, units) {
@@ -267,8 +280,9 @@
       drawMissions();
     }
     function partnerEligible(u) {
-      return u.alive && u.uid !== sim.state.actor && !u.carried && !u.carriedBy &&
-        !u.ailments.some(a => ['sleep','paralyze',2,3].includes(a.kind));
+      if (!u?.alive || u.side !== 'P' || u.uid === sim.state.actor || u.carried || u.carriedBy) return false;
+      return !Array.isArray(u.ailments) || !u.ailments.some(a =>
+        ['sleep','paralyze'].includes(a?.kind) || [2,3].includes(Number(a?.kind)));
     }
     function select(uid) {
       if (draining || auto || confirming || pendingEnd) return;
@@ -276,14 +290,17 @@
       else if (pick?.type === 'team') {
         if (partners.includes(uid)) partners = partners.filter(id => id !== uid);
         else if (partners.length < 2) partners.push(uid);
-      } else if (pick?.targetKind === 3) {
+      } else if (pick?.type === 'lift') {
+        if (partnerEligible(sim.unit(uid))) act({ type: 'lift', actor: sim.state.actor, target: uid });
+        return;
+      } else if (pick?.type === 'skill' && pick.targetKind === 3) {
         act({ type: 'skill', actor: sim.state.actor, commandId: pick.commandId, target: uid });
         return;
       }
       controls();
     }
     function choose(option) {
-      if (option.type === 'team' || option.targetKind === 3) {
+      if (option.type === 'team' || option.type === 'lift' || option.targetKind === 3) {
         pick = option;
         controls();
         return;
@@ -300,8 +317,9 @@
     }
     function commandButton(o) {
       const skill = o.type === 'skill';
-      const label = skill ? skillName(o.commandId) : { attack: 'Attack', team: 'Team Attack', guard: 'Guard' }[o.type];
-      const hint = ['Guard', 'One enemy', 'All enemies', 'One ally', 'All allies', 'Self'][o.targetKind];
+      const count = o.type === 'tower' && Number.isInteger(o.stackSize) && o.stackSize > 1 ? ' ×' + o.stackSize : '';
+      const label = skill ? skillName(o.commandId) : commandLabels[o.type] + count;
+      const hint = [label, 'One enemy', 'All enemies', 'One ally', 'All allies', 'Self'][o.targetKind];
       const node = button('', () => choose(o), 'bui-command bui-' + o.type,
         o.reason ? pretty(o.reason).toLowerCase() : hint);
       node.append(h('b', { text: label }));
@@ -327,12 +345,15 @@
         return;
       }
       const { actor, options } = sim.pending();
-      const team = pick?.type === 'team', allySkill = pick?.targetKind === 3;
+      const team = pick?.type === 'team', lift = pick?.type === 'lift';
+      const allySkill = pick?.type === 'skill' && pick.targetKind === 3;
+      const allowEnemy = !lift && !allySkill;
       if (!sim.unit(target)?.alive) target = sim.state.units.find(u => u.side === 'E' && u.alive)?.uid;
       for (const [uid, { btn }] of tiles) {
         const unit = sim.unit(uid), ally = unit.side === 'P';
-        const selected = ally ? partners.includes(uid) : uid === target && !allySkill;
-        const selectable = ally ? allySkill || (team && partnerEligible(unit) && (selected || partners.length < 2)) : !allySkill;
+        const selected = ally ? partners.includes(uid) : uid === target && allowEnemy;
+        const canPartner = lift || (team && (selected || partners.length < 2));
+        const selectable = ally ? allySkill || (canPartner && partnerEligible(unit)) : allowEnemy;
         btn.disabled = auto || !unit.alive || !selectable;
         btn.classList.toggle('bui-active', actor === uid);
         btn.classList.toggle('bui-selected', selected);
@@ -348,12 +369,11 @@
           const execute = button('Execute', () => act({ actor, type: 'team', partners, target }), 'primary');
           execute.disabled = !partners.length;
           commands.prepend(execute);
-        } else prompt.textContent = skillName(pick.commandId) + ' · Choose an ally';
+        } else prompt.textContent = lift ? 'Choose an ally to lift' : skillName(pick.commandId) + ' · Choose an ally';
       } else {
         prompt.textContent = name(actor) + (auto ? ' · Auto battle' : ' · Target ' + name(target));
-        const skills = options.filter(o => o.type === 'skill').slice(0, 4);
-        const find = type => options.find(o => o.type === type);
-        commands.replaceChildren(...[find('attack'), ...skills, find('team'), find('guard')].filter(Boolean).map(commandButton));
+        commands.replaceChildren(...options.filter(o => o?.type === 'skill' || Object.hasOwn(commandLabels, o?.type))
+          .map(commandButton));
       }
     }
 
@@ -362,10 +382,18 @@
         case 'wave_start': return 'Wave ' + e.wave + (e.boss ? ' · Boss' : '');
         case 'turn_start': return name(e.actor) + ' takes the turn';
         case 'skip': return name(e.actor) + ' skips a turn · ' + pretty(e.reason);
-        case 'command': return name(e.actor) + ' · ' + (e.commandId ? skillName(e.commandId) :
-          ({ attack: 'Attack', team: 'Team Attack', guard: 'Guard' }[e.kind] || e.kind));
-        case 'damage': return name(e.src) + ' → ' + name(e.dst) + ' −' + e.amount + ' HP' +
-          (e.crit ? ' · Critical' : '') + (e.weak ? ' · Weak' : '');
+        case 'command': return name(e.actor) + ' · ' + (e.commandId != null ? skillName(e.commandId) :
+          (Object.hasOwn(commandLabels, e.kind) ? commandLabels[e.kind] : pretty(e.kind || 'Command')));
+        case 'lift': return name(e.actor) + ' lifts ' + name(e.target) +
+          (Array.isArray(e.stack) ? ' · Tower ×' + e.stack.length : '');
+        case 'tower_dissolve': return name(e.base) + '’s tower disbands' +
+          (e.reason === 'wave' ? ' · Wave cleared' : e.reason === 'base_ko' ? ' · Base knocked out' : '');
+        case 'damage': {
+          const amount = hitAmount(e);
+          return name(e.src) + ' → ' + name(e.dst) + (amount ? ' −' + amount : ' 0') + ' HP' +
+            (e.tower && e.hits > 1 && Number.isInteger(e.hit) ? ' · Tower hit ' + (e.hit + 1) + '/' + e.hits : '') +
+            (e.crit ? ' · Critical' : '') + (e.weak ? ' · Weak' : '');
+        }
         case 'heal': return name(e.dst) + ' recovered ' + e.amount + ' HP';
         case 'ko': return name(e.uid) + ' was knocked out';
         case 'sp': return name(e.uid) + ' ' + signed(e.delta) + ' SP';
@@ -404,15 +432,34 @@
           prompt.textContent = text;
           tile?.btn.classList.add('bui-atk');
           return 350;
+        case 'lift':
+          syncArena();
+          prompt.textContent = text;
+          tiles.get(e.target)?.btn.classList.add('bui-atk');
+          return 350;
+        case 'tower_dissolve':
+          // The sim may already be on the next wave. Preserve outgoing HP and KO frames.
+          for (const t of tiles.values()) {
+            if (e.base == null || t.base !== e.base) continue;
+            t.btn.classList.remove('bui-is-carrying', 'bui-is-carried');
+            t.btn.querySelector('.bui-tower')?.remove();
+            t.btn.querySelector('.bui-carried')?.remove();
+            t.base = null;
+          }
+          prompt.textContent = text;
+          return 350;
         case 'heal':
         case 'damage': {
           if (!tile) return 0;
-          const heal = e.t === 'heal';
-          tile.hp.change(heal ? e.amount : -e.amount);
+          const heal = e.t === 'heal', amount = hitAmount(e);
+          tile.hp.change(heal ? amount : -amount);
           if (!heal) tile.btn.classList.add('bui-hit');
-          const prefix = heal ? '+' : (e.crit ? 'Crit! ' : '') + (e.weak ? 'Weak! ' : '') + '−';
-          tile.btn.append(span('float' + (heal ? ' bui-good' : ''), prefix + number(e.amount)));
-          return e.hits > 1 && e.hit + 1 < e.hits ? 180 : 600;
+          const prefix = !amount ? '' : heal ? '+' : (e.crit ? 'Crit! ' : '') + (e.weak ? 'Weak! ' : '') + '−';
+          const more = e.hits > 1 && e.hit + 1 < e.hits;
+          const popup = span('float' + (heal ? ' bui-good' : ''), prefix + number(amount));
+          if (e.tower && more) popup.classList.add('bui-quick');
+          tile.btn.append(popup);
+          return more ? (e.tower ? 350 : 180) : 600;
         }
         case 'ko': tile?.btn.classList.add('bui-ko'); return 250;
         case 'sp': tile?.sp?.change(e.delta); return 0;

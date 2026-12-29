@@ -1,5 +1,5 @@
 {
-  "rules_version": "p3.1",
+  "rules_version": "p3.5",
   "session": { "battle_session_id": 12, "m_stage_id": 100101, "seed": 2654435769 },
   "stage": { "id": 100101, "bgm": "stage_audio", "boss_bgm": "boss_audio", "clear_num": 3 },
   "party": [

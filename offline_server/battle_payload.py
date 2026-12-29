@@ -5,7 +5,7 @@ import json
 from threading import Lock
 from weakref import WeakKeyDictionary
 
-RULES_VERSION = "p3.1"
+RULES_VERSION = "p3.5"
 _STATS = ("hp", "atk", "def", "inte", "res", "spd")
 _CLEAN_DEL_FLGS = (0, [], None, "")
 
@@ -436,11 +436,10 @@ def _resolve_party_raw(
 
         char_weapons = weapons_by_char.get(tcid, [])
         char_equips = equips_by_char.get(tcid, [])
+        weapon_stats = {stat: sum(int(gear[stat]) for gear in char_weapons) for stat in _STATS}
         stats = {}
         for stat in _STATS:
-            total = int(char[stat])
-            for gear in char_weapons:
-                total += int(gear[stat])
+            total = int(char[stat]) + weapon_stats[stat]
             for gear in char_equips:
                 total += int(gear[stat])
             stats[stat] = total
@@ -491,6 +490,7 @@ def _resolve_party_raw(
                 "character_type": int(mchar["character_type"]),
                 "gender": int(mchar["gender"]),
                 **stats,
+                "weapon_stats": weapon_stats,
                 "weapon_type": weapon_type,
                 "wm_lv": wm_lv,
                 "attr": [

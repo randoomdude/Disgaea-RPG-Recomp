@@ -730,3 +730,36 @@ it('Guard dispatches neither attack voice nor attack sound', async () => {
   await flush();
   assert.deepEqual(h.fetches, []);
 });
+
+it('Tower Attack plays the attack sound and the base player’s voice when available', async () => {
+  const h = setupHarness();
+  await AudioEngine.unlock();
+  const ctx = {unitsByUid:{p1:{side:'P',voice_dir:'172_1'}, p2:{side:'P'}, e1:{side:'E',voice_dir:'9'}}};
+  const tower = actor => AudioEngine.onEvent({t:'command', actor, kind:'tower', commandId:null}, ctx);
+  tower('e1');
+  await flush();
+  assert.deepEqual(h.fetches, []);
+  tower('p2');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.fetches, ['/assets/audio/se/se_a_0100.ogg']);
+  h.now += 100;
+  tower('p1');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.fetches, ['/assets/audio/se/se_a_0100.ogg', '/assets/audio/voice/battle/172_1/voice_attack.ogg']);
+  assert.equal(h.ctx.sources.length, 3);
+});
+
+it('Lift, Put Down and automatic tower dissolution stay silent', async () => {
+  const h = setupHarness();
+  await AudioEngine.unlock();
+  const ctx = {unitsByUid:{p1:{side:'P',voice_dir:'172_1'}}};
+  for (const event of [
+    {t:'command',actor:'p1',kind:'lift',commandId:null},
+    {t:'lift',actor:'p1',target:'p2',stack:['p1','p2']},
+    {t:'command',actor:'p1',kind:'unlift',commandId:null},
+    ...['unlift','wave','base_ko'].map(reason => ({t:'tower_dissolve',base:'p1',reason}))
+  ]) AudioEngine.onEvent(event, ctx);
+  await flush();
+  assert.deepEqual(h.fetches, []);
+  assert.equal(h.ctx.sources.length, 0);
+});

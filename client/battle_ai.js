@@ -27,8 +27,30 @@
 })(typeof self !== 'undefined' ? self : this, function (BattleEffects) {
   'use strict';
 
-  var DEFAULT_BUFF_CAP = 1000;
-  var DEFAULT_DEBUFF_CAP = 90;
+  var DEFAULT_BUFF_CAP = 500;
+  var DEFAULT_DEBUFF_CAP = 80;
+  var DEFAULT_RULES = {
+    buffCap: DEFAULT_BUFF_CAP,
+    debuffCap: DEFAULT_DEBUFF_CAP,
+    damageModel: 'jp_hatena_rational',
+    guardFactor: 0.5,
+  };
+
+  function baseDamage(A, D, power, model) {
+    var pw = power == null ? 100 : power;
+    if (!(A > 0) || !(pw > 0)) return 0;
+    var m = model || DEFAULT_RULES.damageModel;
+    if (m === 'legacy_p3_1') {
+      return (A * A / Math.max(1, A + D)) * (pw / 100);
+    }
+    var r = A / Math.max(1, D);
+    if (m === 'jp_wiki_expr') {
+      var p = pw / 100;
+      var k = p / 4;
+      return Math.max(0, 0.5 * A * (r * r + (1 - k) * r - k) / r) * p;
+    }
+    return Math.max(0, 0.6 * A * (0.8 * r * r + r - 0.3) / (r + 0.1)) * (pw / 100);
+  }
 
   var AILMENT_BY_TP = {
     1: 'poison',
@@ -92,6 +114,10 @@
     return true;
   }
 
+  function isActive(u) {
+    return isAlive(u) && !u.carried && !u.carriedBy;
+  }
+
   function hpPct(u) {
     if (!u || !u.maxHp || u.maxHp <= 0) return 0;
     return (Number(u.hp) / Number(u.maxHp)) * 100;
@@ -111,7 +137,7 @@
     var units = (state && Array.isArray(state.units)) ? state.units : [];
     for (var i = 0; i < units.length; i++) {
       var u = units[i];
-      if (u && u.side === side && isAlive(u)) out.push(u);
+      if (u && u.side === side && isActive(u)) out.push(u);
     }
     out.sort(bySlot);
     return out;
@@ -181,7 +207,15 @@
   }
 
   function getRules(sim) {
-    return (sim && sim.rules) || {};
+    var r = (sim && sim.rules) || null;
+    if (!r) return DEFAULT_RULES;
+    return {
+      buffCap: r.buffCap != null ? r.buffCap : DEFAULT_BUFF_CAP,
+      debuffCap: r.debuffCap != null ? r.debuffCap : DEFAULT_DEBUFF_CAP,
+      damageModel: r.damageModel != null ? r.damageModel : DEFAULT_RULES.damageModel,
+      guardFactor: r.guardFactor != null ? r.guardFactor : DEFAULT_RULES.guardFactor,
+      enemyUsesSp: Boolean(r.enemyUsesSp),
+    };
   }
 
   function normParam(p) {
@@ -208,13 +242,13 @@
 
   function getEffStat(u, param, rules) {
     if (!u) return 0;
-    if (param === 'hp') return Math.max(0, Number(u.hp) || 0);
+    if (param === 'hp') return Math.max(0, Number(u.maxHp != null ? u.maxHp : u.hp) || 0);
     var s = u.stats || u;
     var base = param === 'inte' ? Number(s.inte != null ? s.inte : s.int) || 0 : Number(s[param]) || 0;
     return Math.max(0, base * (1 + getBuffPct(u, param, rules) / 100));
   }
 
-  function getAttrResist(u, attr) {
+  function getAttrResist(u, attr, rules) {
     if (!u || !attr || attr < 1 || attr > 4) return 0;
     var base = Array.isArray(u.attr) && u.attr.length >= attr ? (Number(u.attr[attr - 1]) || 0) : 0;
     var bonus = 0;
@@ -225,6 +259,10 @@
         if (b && b.param === key) bonus += Number(b.value) || 0;
       }
     }
+    var lo = -(rules && rules.debuffCap != null ? rules.debuffCap : DEFAULT_DEBUFF_CAP);
+    var hi = (rules && rules.buffCap != null ? rules.buffCap : DEFAULT_BUFF_CAP);
+    if (bonus < lo) bonus = lo;
+    if (bonus > hi) bonus = hi;
     return base + bonus;
   }
 
@@ -626,7 +664,7 @@
     return makeNormalAttackAction(state, actor, sim);
   }
 
-  function expectedDamageOnTarget(src, dst, cmd, lv, rules, targetCount) {
+  function expectedDamageOnTarget(src, dst, cmd, lv, rules, targetCount, sim) {
     var relCode = cmd && cmd.rel != null ? Number(cmd.rel) : (cmd && cmd.relational_param != null ? Number(cmd.relational_param) : 2);
     var atkParam = REL_TO_PARAM[relCode] || 'atk';
     var A = getEffStat(src, atkParam === 'weak_def_or_res' ? 'atk' : atkParam, rules);
@@ -634,43 +672,56 @@
     var D = defParam === 'weak_def_or_res'
       ? Math.min(getEffStat(dst, 'def', rules), getEffStat(dst, 'res', rules))
       : getEffStat(dst, defParam, rules);
-    var base = (A * A) / Math.max(1, A + D);
+    var model = rules && rules.damageModel ? rules.damageModel : DEFAULT_RULES.damageModel;
     var attr = cmd && cmd.attr != null ? Number(cmd.attr) : 0;
-    var elem = attr ? Math.max(0, 1 - getAttrResist(dst, attr) / 100) : 1.0;
+    var elem = attr ? Math.max(0, 1 - getAttrResist(dst, attr, rules) / 100) : 1.0;
 
+    var lo = -(rules && rules.debuffCap != null ? rules.debuffCap : DEFAULT_DEBUFF_CAP);
+    var hi = (rules && rules.buffCap != null ? rules.buffCap : DEFAULT_BUFF_CAP);
     var dmgUp = 0;
     if (Array.isArray(src.buffs)) {
       for (var i = 0; i < src.buffs.length; i++) {
         var b = src.buffs[i];
         if (!b || b.param !== 'damage_up') continue;
         var k = b.kind || 'all';
-        if (k === 'all' || (k === 'command' && cmd) || (k === 'attack' && !cmd) ||
+        if (k === 'all' || (k === 'command' && cmd && (!b.category || b.category === cmd.category)) || (k === 'attack' && !cmd) ||
             (k === 'single' && targetCount === 1) || (k === 'target_all' && targetCount > 1) ||
             (k === 'attr' && (b.attr || 0) === attr)) {
           dmgUp += Number(b.value) || 0;
         }
       }
     }
+    if (dmgUp < lo) dmgUp = lo;
+    if (dmgUp > hi) dmgUp = hi;
     var dmgDown = 0;
     if (Array.isArray(dst.buffs)) {
       for (var j = 0; j < dst.buffs.length; j++) {
         var d = dst.buffs[j];
         if (!d || d.param !== 'damage_down') continue;
         var dk = d.kind || 'all';
-        if (dk === 'all' || (dk === 'command' && cmd) || (dk === 'attack' && !cmd) ||
+        if (dk === 'all' || (dk === 'command' && cmd && (!d.category || d.category === cmd.category)) || (dk === 'attack' && !cmd) ||
             (dk === 'single' && targetCount === 1) || (dk === 'target_all' && targetCount > 1) ||
             (dk === 'attr' && (d.attr || 0) === attr)) {
           dmgDown += Number(d.value) || 0;
         }
       }
     }
+    if (dmgDown < lo) dmgDown = lo;
+    if (dmgDown > hi) dmgDown = hi;
     var bonus = Math.max(0, 1 + dmgUp / 100) * Math.max(0, 1 - dmgDown / 100);
-    var guard = dst.guard ? 0.5 : 1;
+    var guard = dst.guard ? (rules && rules.guardFactor != null ? rules.guardFactor : DEFAULT_RULES.guardFactor) : 1;
+
+    function calcBase(powerPct) {
+      if (sim && typeof sim.baseDamage === 'function') {
+        return sim.baseDamage(A, D, powerPct, model);
+      }
+      return baseDamage(A, D, powerPct, model);
+    }
 
     var total = 0;
     if (!cmd) {
       // Normal attack: power 100%, attr None
-      return base * 1.0 * elem * bonus * guard;
+      return calcBase(100) * elem * bonus * guard;
     }
 
     var types = cmd.types || cmd.command_types || [];
@@ -687,8 +738,8 @@
     for (var idx = 0; idx < types.length; idx++) {
       var typeCode = Number(types[idx]);
       if (typeCode === 1) {
-        var pwr = getCmdEffectValue(cmd, idx, lv) / 100;
-        total += base * pwr * elem * bonus * guard * contMult;
+        var pwrPct = getCmdEffectValue(cmd, idx, lv);
+        total += calcBase(pwrPct) * elem * bonus * guard * contMult;
       } else if (typeCode === 44) {
         var pct = getCmdEffectValue(cmd, idx, lv) / 100;
         total += Math.max(0, Number(dst.hp) || 0) * pct;
@@ -720,6 +771,31 @@
     var rules = getRules(sim);
     var allies = getAliveSide(state, actor.side);
     var enemies = getAliveSide(state, oppSide(actor.side));
+
+    function pickLowestHpEnemy() {
+      var atkTarget = enemies[0];
+      var bestAtkDmg = expectedDamageOnTarget(actor, atkTarget, null, 1, rules, 1, sim);
+      for (var fi = 1; fi < enemies.length; fi++) {
+        var cand = enemies[fi];
+        var dmg = expectedDamageOnTarget(actor, cand, null, 1, rules, 1, sim);
+        // Prefer lowest HP, breaking ties by highest normal-attack expected damage then slot
+        if (cand.hp < atkTarget.hp || (cand.hp === atkTarget.hp && dmg > bestAtkDmg)) {
+          atkTarget = cand;
+          bestAtkDmg = dmg;
+        }
+      }
+      return atkTarget;
+    }
+
+    // Carrying units must perform a Tower attack instead of an illegal attack or skill
+    if (actor.carrying && actor.carrying.length > 0 && enemies.length > 0) {
+      return {
+        type: 'tower',
+        actor: actor.uid,
+        target: pickLowestHpEnemy().uid,
+      };
+    }
+
     var forgotten = hasAilment(actor, 'forget');
     var usesSp = actor.side === 'P' || Boolean(rules.enemyUsesSp);
     var curSp = Number(actor.sp) || 0;
@@ -820,14 +896,14 @@
 
       if (targetKind === 2) {
         for (var ei = 0; ei < enemies.length; ei++) {
-          expDmg += expectedDamageOnTarget(actor, enemies[ei], c, entry.lv, rules, enemies.length);
+          expDmg += expectedDamageOnTarget(actor, enemies[ei], c, entry.lv, rules, enemies.length, sim);
         }
         chosenTarget = enemies[0].uid;
       } else if (targetKind === 1) {
         var bestOne = -1;
         var chosenEnemy = enemies[0];
         for (var si = 0; si < enemies.length; si++) {
-          var one = expectedDamageOnTarget(actor, enemies[si], c, entry.lv, rules, 1);
+          var one = expectedDamageOnTarget(actor, enemies[si], c, entry.lv, rules, 1, sim);
           if (one > bestOne || (one === bestOne && enemies[si].hp < chosenEnemy.hp)) {
             bestOne = one;
             chosenEnemy = enemies[si];
@@ -863,21 +939,10 @@
     }
 
     // 3. Fallback normal attack on most-weak / lowest-HP alive enemy (deterministic)
-    var atkTarget = enemies[0];
-    var bestAtkDmg = expectedDamageOnTarget(actor, atkTarget, null, 1, rules, 1);
-    for (var fi = 1; fi < enemies.length; fi++) {
-      var cand = enemies[fi];
-      var dmg = expectedDamageOnTarget(actor, cand, null, 1, rules, 1);
-      // Prefer lowest HP, breaking ties by highest normal-attack expected damage then slot
-      if (cand.hp < atkTarget.hp || (cand.hp === atkTarget.hp && dmg > bestAtkDmg)) {
-        atkTarget = cand;
-        bestAtkDmg = dmg;
-      }
-    }
     return {
       type: 'attack',
       actor: actor.uid,
-      target: atkTarget.uid,
+      target: pickLowestHpEnemy().uid,
     };
   }
 
@@ -891,5 +956,6 @@
     install: install,
     enemyTurn: enemyTurn,
     autoAction: autoAction,
+    baseDamage: baseDamage,
   };
 });

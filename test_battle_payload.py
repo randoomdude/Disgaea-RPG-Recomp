@@ -124,7 +124,7 @@ class TestBattlePayload(unittest.TestCase):
                     assert session is not None
                     payload = build_battle_payload(ctx, conn, session=session)
 
-                self.assertEqual(payload["rules_version"], "p3.1")
+                self.assertEqual(payload["rules_version"], "p3.5")
                 self.assertEqual(payload["session"]["battle_session_id"], session["id"])
                 self.assertEqual(payload["session"]["m_stage_id"], 100101)
                 self.assertEqual(
@@ -154,6 +154,14 @@ class TestBattlePayload(unittest.TestCase):
 
                 # Party order and fields
                 self.assertEqual([p["uid"] for p in payload["party"]], ["p1", "p2"])
+                self.assertEqual(
+                    payload["party"][0]["weapon_stats"],
+                    {"hp": 0, "atk": 0, "def": 0, "inte": 0, "res": 0, "spd": 0},
+                )
+                self.assertEqual(
+                    payload["party"][1]["weapon_stats"],
+                    {"hp": 0, "atk": 0, "def": 0, "inte": 0, "res": 0, "spd": 0},
+                )
                 self.assertEqual(payload["party"][0]["m_character_id"], 1)
                 self.assertEqual(payload["party"][0]["voice_dir"], "1")
                 self.assertEqual(payload["party"][0]["linkage"]["base"], 40)
@@ -235,6 +243,13 @@ class TestBattlePayload(unittest.TestCase):
                 for stat in ("hp", "atk", "def", "inte", "res", "spd"):
                     expected = c1[stat] + w_eq[stat] + e_eq[stat]
                     self.assertEqual(p1[stat], expected, f"stat mismatch for {stat}")
+                    self.assertEqual(
+                        p1["weapon_stats"][stat],
+                        int(w_eq[stat]),
+                        f"weapon_stats mismatch for {stat}",
+                    )
+                self.assertTrue(any(v > 0 for v in p1["weapon_stats"].values()))
+                self.assertTrue(any(int(e_eq[s]) > 0 for s in ("hp", "atk", "def", "inte", "res", "spd")))
 
                 self.assertEqual(p1["weapon_type"], weapon_master["weapon_type"])
                 expected_wm = 12 if 1 <= weapon_master["weapon_type"] <= 9 else 0
@@ -244,6 +259,72 @@ class TestBattlePayload(unittest.TestCase):
                 # Laharl main 11 (+ additional 15) + sub_1 12
                 self.assertIn(11, p1["evilities"])
                 self.assertIn(12, p1["evilities"])
+                _assert_no_json_text(self, payload)
+                _assert_reference_closure(self, payload)
+            finally:
+                ctx.save.close()
+
+    def test_weapon_stats_barehanded_and_excludes_armor_equipment(self) -> None:
+        stats_keys = ("hp", "atk", "def", "inte", "res", "spd")
+        zero_stats = {s: 0 for s in stats_keys}
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _make_ctx(tmp)
+            try:
+                weapon_id = next(iter(ctx.master.weapons))
+                equip_ids = list(ctx.master.equipments)[:2]
+
+                with ctx.save.tx() as (conn, delta):
+                    # p1: equipped with weapon + armor/equipment (+ deleted weapon that must be ignored)
+                    c1, _, _ = grant_character(ctx, conn, delta, 1, level=10)
+                    # p2: bare-handed, but wearing armor/equipment
+                    c2, _, _ = grant_character(ctx, conn, delta, 2, level=10)
+                    # p3: completely bare-handed (no weapon, no armor/equipment)
+                    c3, _, _ = grant_character(ctx, conn, delta, 3, level=10)
+
+                    w_eq = battle_engine.grant_weapon(ctx, conn, delta, weapon_id, lv=8)
+                    ctx.save.update_weapon(conn, delta, w_eq["id"], set_chara_id=c1["id"], set_no=1)
+
+                    w_del = battle_engine.grant_weapon(ctx, conn, delta, weapon_id, lv=9)
+                    ctx.save.update_weapon(
+                        conn, delta, w_del["id"], set_chara_id=c1["id"], set_no=1, del_flg=[1]
+                    )
+
+                    e1_a = battle_engine.grant_equipment(ctx, conn, delta, equip_ids[0], lv=6)
+                    ctx.save.update_equipment(conn, delta, e1_a["id"], set_chara_id=c1["id"], set_no=1)
+                    e1_b = battle_engine.grant_equipment(ctx, conn, delta, equip_ids[-1], lv=7)
+                    ctx.save.update_equipment(conn, delta, e1_b["id"], set_chara_id=c1["id"], set_no=2)
+
+                    e2_a = battle_engine.grant_equipment(ctx, conn, delta, equip_ids[0], lv=5)
+                    ctx.save.update_equipment(conn, delta, e2_a["id"], set_chara_id=c2["id"], set_no=1)
+
+                    ctx.save.upsert_deck(conn, delta, 1, positions=[c1["id"], c2["id"], c3["id"]])
+                    battle_engine.start_battle(ctx, conn, delta, m_stage_id=100101, t_deck_no=1)
+                    session = ctx.save.get_active_battle_session(conn)
+                    payload = build_battle_payload(ctx, conn, session=session)
+
+                p1, p2, p3 = payload["party"]
+
+                # p1: weapon_stats has ONLY equipped weapon stats; top-level stats include char + weapon + armor
+                expected_w1 = {s: int(w_eq[s]) for s in stats_keys}
+                self.assertEqual(p1["weapon_stats"], expected_w1)
+                self.assertNotEqual(p1["weapon_stats"], zero_stats)
+                self.assertTrue(any(int(e1_a[s]) + int(e1_b[s]) > 0 for s in stats_keys))
+                for s in stats_keys:
+                    self.assertEqual(p1[s], int(c1[s]) + int(w_eq[s]) + int(e1_a[s]) + int(e1_b[s]))
+
+                # p2: bare-handed with armor -> weapon_stats is all zeros, top-level includes char + armor
+                self.assertEqual(p2["weapon_stats"], zero_stats)
+                self.assertEqual(p2["weapon_type"], 0)
+                for s in stats_keys:
+                    self.assertEqual(p2[s], int(c2[s]) + int(e2_a[s]))
+
+                # p3: completely bare-handed -> weapon_stats is all zeros, top-level equals char stats
+                self.assertEqual(p3["weapon_stats"], zero_stats)
+                self.assertEqual(p3["weapon_type"], 0)
+                for s in stats_keys:
+                    self.assertEqual(p3[s], int(c3[s]))
+
+                _assert_no_json_text(self, payload)
                 _assert_reference_closure(self, payload)
             finally:
                 ctx.save.close()

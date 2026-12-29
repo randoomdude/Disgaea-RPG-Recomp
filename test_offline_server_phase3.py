@@ -197,7 +197,7 @@ class Phase3HTTP(unittest.TestCase):
         payload = json.loads(data)
         self.assertEqual(set(payload), {"rules_version", "session", "stage", "waves", "enemies",
                                         "party", "commands", "evilities", "missions", "crit", "warnings"})
-        self.assertEqual(payload["rules_version"], "p3.1")
+        self.assertEqual(payload["rules_version"], "p3.5")
         session = payload["session"]
         self.assertEqual(session["battle_session_id"], sid)
         self.assertEqual(session["m_stage_id"], 100101)

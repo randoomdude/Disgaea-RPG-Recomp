@@ -33,14 +33,15 @@
   'use strict';
 
   var DEFAULT_RULES = {
-    buffCap: 1000,
-    debuffCap: 90,
+    buffCap: 500,
+    debuffCap: 80,
+    damageModel: 'jp_hatena_rational',
     maxSp: 100,
     timelineMin: 0,
     timelineMax: 1000,
     varianceBase: 0.95,
     varianceSpan: 0.10,
-    selfDamageCanKo: false,
+    selfDamageCanKo: true,
   };
 
   var REL_TO_PARAM = {
@@ -226,19 +227,36 @@
     return 0.5;
   }
 
+  function baseDamage(A, D, power, model) {
+    var pw = power == null ? 100 : power;
+    if (!(A > 0) || !(pw > 0)) return 0;
+    var m = model || DEFAULT_RULES.damageModel;
+    if (m === 'legacy_p3_1') {
+      return (A * A / Math.max(1, A + D)) * (pw / 100);
+    }
+    var r = A / Math.max(1, D);
+    if (m === 'jp_wiki_expr') {
+      var p = pw / 100;
+      var k = p / 4;
+      return Math.max(0, 0.5 * A * (r * r + (1 - k) * r - k) / r) * p;
+    }
+    return Math.max(0, 0.6 * A * (0.8 * r * r + r - 0.3) / (r + 0.1)) * (pw / 100);
+  }
+
   function getRules(ctx) {
     var r = (ctx && ctx.rules) || (ctx && ctx.sim && ctx.sim.rules) || null;
     if (!r) return DEFAULT_RULES;
     return {
       buffCap: r.buffCap != null ? r.buffCap : DEFAULT_RULES.buffCap,
       debuffCap: r.debuffCap != null ? r.debuffCap : DEFAULT_RULES.debuffCap,
+      damageModel: r.damageModel != null ? r.damageModel : DEFAULT_RULES.damageModel,
       maxSp: r.maxSp != null ? r.maxSp : DEFAULT_RULES.maxSp,
       timelineMin: r.timelineMin != null ? r.timelineMin : DEFAULT_RULES.timelineMin,
       timelineMax: r.timelineMax != null ? r.timelineMax : DEFAULT_RULES.timelineMax,
       guardFactor: r.guardFactor ?? 0.5,
       varianceBase: r.varianceMin ?? r.varianceBase ?? DEFAULT_RULES.varianceBase,
       varianceSpan: r.varianceRange ?? r.varianceSpan ?? DEFAULT_RULES.varianceSpan,
-      selfDamageCanKo: Boolean(r.selfDamageCanKo),
+      selfDamageCanKo: r.selfDamageCanKo != null ? Boolean(r.selfDamageCanKo) : DEFAULT_RULES.selfDamageCanKo,
     };
   }
 
@@ -342,10 +360,12 @@
         if (b && b.param === key) bonus += Number(b.value) || 0;
       }
     }
-    return base + bonus;
+    var lo = -(rules ? rules.debuffCap : DEFAULT_RULES.debuffCap);
+    var hi = rules ? rules.buffCap : DEFAULT_RULES.buffCap;
+    return base + clamp(bonus, lo, hi);
   }
 
-  function getDamageModPct(u, param, attr, cmd, targetCount) {
+  function getDamageModPct(u, param, attr, cmd, targetCount, rules) {
     if (!u || !Array.isArray(u.buffs)) return 0;
     var isCommand = Boolean(cmd && cmd.id != null);
     var sum = 0;
@@ -362,10 +382,12 @@
       else if (k === 'attr') match = (b.attr == null ? 0 : b.attr) === (attr || 0);
       if (match) sum += Number(b.value) || 0;
     }
-    return sum;
+    var lo = -(rules ? rules.debuffCap : DEFAULT_RULES.debuffCap);
+    var hi = rules ? rules.buffCap : DEFAULT_RULES.buffCap;
+    return clamp(sum, lo, hi);
   }
 
-  function getAilmentResist(u, resistIdx, resistParam) {
+  function getAilmentResist(u, resistIdx, resistParam, rules) {
     var base = 0;
     if (Array.isArray(u.resist) && resistIdx >= 0 && resistIdx < u.resist.length) {
       base = Number(u.resist[resistIdx]) || 0;
@@ -377,7 +399,9 @@
         if (b && b.param === resistParam) bonus += Number(b.value) || 0;
       }
     }
-    return base + bonus;
+    var lo = -(rules ? rules.debuffCap : DEFAULT_RULES.debuffCap);
+    var hi = rules ? rules.buffCap : DEFAULT_RULES.buffCap;
+    return clamp(base + clamp(bonus, lo, hi), 0, 100);
   }
 
   function applyHpLoss(target, amount, events) {
@@ -438,16 +462,19 @@
       var live = c.targets.filter(isAlive);
       for (var target of live) {
         if (!isAlive(target)) continue;
-        rawCtx.sim.attack(src, target, {
+        var attackOpts = {
           kind: 'skill', category: cmd?.category, rel: relCode, attr: c.attr,
           power: c.value * (powerScale ?? 1), variance: resolveVariance(cmd), targetCount: live.length,
-        }, continuousIdx == null ? {} : { continuous: continuousIdx });
+        };
+        if (rawCtx.damageUpSource) attackOpts.damageUpSource = rawCtx.damageUpSource;
+        rawCtx.sim.attack(src, target, attackOpts, continuousIdx == null ? {} : { continuous: continuousIdx });
       }
       return events;
     }
     var atkParam = REL_TO_PARAM[relCode] || 'atk';
     var A = getEffectiveStat(src, atkParam === 'weak_def_or_res' ? 'atk' : atkParam, rules);
-    var power = (c.value / 100) * (powerScale == null ? 1 : powerScale);
+    var powerPct = c.value * (powerScale == null ? 1 : powerScale);
+    var dmgUpSrc = (rawCtx && rawCtx.damageUpSource) || src;
     var varianceWeights = resolveVariance(cmd);
     var wSum = 0;
     for (var wi = 0; wi < varianceWeights.length; wi++) wSum += varianceWeights[wi];
@@ -472,7 +499,9 @@
         D = getEffectiveStat(dst, defParam, rules);
       }
 
-      var base = (A * A) / Math.max(1, A + D);
+      var base = (rawCtx && rawCtx.sim && typeof rawCtx.sim.baseDamage === 'function')
+        ? rawCtx.sim.baseDamage(A, D, powerPct, rules.damageModel)
+        : baseDamage(A, D, powerPct, rules.damageModel);
       var resistVal = getAttrResist(dst, c.attr, rules);
       var elem = c.attr ? Math.max(0, 1 - resistVal / 100) : 1.0;
       var weak = Boolean(c.attr && resistVal < 0);
@@ -483,20 +512,18 @@
       var critMult = isCrit ? critDmg / 100 : 1;
       var varMult = noVar ? 1 : rules.varianceBase + rules.varianceSpan * nextRand(rawCtx);
 
-      var dmgUp = getDamageModPct(src, 'damage_up', c.attr, cmd, targetCount);
-      var dmgDown = getDamageModPct(dst, 'damage_down', c.attr, cmd, targetCount);
+      var dmgUp = getDamageModPct(dmgUpSrc, 'damage_up', c.attr, cmd, targetCount, rules);
+      var dmgDown = getDamageModPct(dst, 'damage_down', c.attr, cmd, targetCount, rules);
       var bonus = Math.max(0, 1 + dmgUp / 100) * Math.max(0, 1 - dmgDown / 100);
       var guard = dst.guard ? (rules.guardFactor ?? 0.5) : 1;
 
-      var total = base * power * elem * critMult * varMult * bonus * guard;
+      var total = base * elem * critMult * varMult * bonus * guard;
       var hits = varianceWeights.length;
 
       for (var h = 0; h < hits; h++) {
         if (!isAlive(dst)) break;
         var w = varianceWeights[h];
-        var hitAmt = Math.floor(total * (w / wSum));
-        if (total > 0 && w > 0 && hitAmt < 1) hitAmt = 1;
-        if (hitAmt < 0) hitAmt = 0;
+        var hitAmt = total > 0 && w > 0 ? Math.max(1, Math.floor(total * (w / wSum))) : 0;
         var ev = {
           t: 'damage',
           src: src.uid,
@@ -568,11 +595,11 @@
         var dst = c.targets[i];
         if (!isAlive(dst)) continue;
 
-        if (dst.statusTroubleBlock || dst.ailmentImmune || dst.immuneAilments) {
+        if (dst.statusTroubleBlock || dst.ailmentImmune || dst.immuneAilments || getBuffPct(dst, 'immune', c.rules) > 0) {
           events.push({ t: 'resist', dst: dst.uid, kind: info.kind, reason: 'immune' });
           continue;
         }
-        var resist = getAilmentResist(dst, info.resistIdx, info.resistParam);
+        var resist = getAilmentResist(dst, info.resistIdx, info.resistParam, c.rules);
         if (resist >= 100) {
           events.push({ t: 'resist', dst: dst.uid, kind: info.kind, reason: 'resist' });
           continue;
@@ -978,5 +1005,6 @@
     HANDLERS: HANDLERS,
     UNHANDLED: UNHANDLED,
     isExecutableCommand: isExecutableCommand,
+    baseDamage: baseDamage,
   };
 });

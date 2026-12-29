@@ -5,10 +5,13 @@
   'use strict';
 
   const DEFAULT_RULES = {
-    buffCap: 1000, debuffCap: 90, initSp: 20, maxSp: 100, turnStartSp: 10,
-    enemyUsesSp: false, wmBonusPerLv: 1, enableGuard: true, enableTeamAttack: true,
-    maxActions: 999, rulesVersion: 'p3.1',
-    varianceMin: 0.95, varianceRange: 0.10, poisonPct: 10, guardFactor: 0.5,
+    rulesVersion: 'p3.5', damageModel: 'jp_hatena_rational',
+    gaugeMode: 'disgaea_rpg', waveResetPlayerGauge: true,
+    buffCap: 500, debuffCap: 80, initSp: 20, maxSp: 100, turnStartSp: 10,
+    enemyUsesSp: false, wmBonusPerLv: 2, enableGuard: false,
+    enableTower: true, maxLiftsPerTurn: 10, enableTeamAttack: true, teamSpPerMember: 1,
+    maxActions: 999, varianceMin: 0.95, varianceRange: 0.10,
+    poisonPct: 25, poisonCanKo: false, guardFactor: 0.5,
     guardSp: 10, guardPos: 300, teamBonusPct: 10, partnerGaugeCost: 300, selfDamageCanKo: true
   };
   class InvalidAction extends Error {
@@ -107,6 +110,17 @@
       default: return true;
     }
   }
+  function baseDamage(A, D, power = 100, model = 'jp_hatena_rational') {
+    if (!(A > 0) || !(power > 0)) return 0;
+    const p = power / 100;
+    if (model === 'legacy_p3_1') return A * A / Math.max(1, A + D) * p;
+    const r = A / Math.max(1, D);
+    if (model === 'jp_wiki_expr') {
+      const k = p / 4;
+      return Math.max(0, 0.5 * A * (r * r + (1 - k) * r - k) / r) * p;
+    }
+    return Math.max(0, 0.6 * A * (0.8 * r * r + r - 0.3) / (r + 0.1)) * p;
+  }
   function calcDamage(src, dst, opts = {}) {
     const rules = {...DEFAULT_RULES,...opts.rules};
     const random = opts.random || (typeof opts.rng === 'function' ? opts.rng : () => roll(opts.rng));
@@ -119,9 +133,9 @@
     const crit = !expected && random() < stat(src, 7, rules) / 100;
     const variance = expected ? 1 : rules.varianceMin + rules.varianceRange * random();
     const match = b => damageFilter(b, opts);
-    const bonus = (1 + buffSum(src, 'damage_up', rules, match) / 100) *
+    const bonus = Math.max(0, 1 + buffSum(opts.damageUpSource ?? src, 'damage_up', rules, match) / 100) *
       Math.max(0, 1 - buffSum(dst, 'damage_down', rules, match) / 100);
-    const total = A * A / Math.max(1, A + D) * ((opts.power ?? 100) / 100) *
+    const total = baseDamage(A, D, opts.power ?? 100, opts.damageModel || rules.damageModel) *
       Math.max(0, 1 - resist / 100) * (crit ? stat(src, 8, rules) / 100 : 1) *
       variance * bonus * (dst.guard ? rules.guardFactor : 1);
     const distribution = opts.variance || opts.variance_rates;
@@ -134,8 +148,10 @@
   const gauge = value => clamp(Math.round(value * 1e6) / 1e6, 0, 1000);
   const priority = (a,b) => b.prio - a.prio || (a.side === b.side ? a.slot - b.slot : a.side === 'P' ? -1 : 1);
   const speed = (u,rules) => Math.max(1, stat(u, 6, rules));
+  const tickRate = (u,rules) => rules.gaugeMode === 'disgaea_rpg'
+    ? (Math.max(0, stat(u, 6, rules)) + 50) / 8 : speed(u, rules);
   function nextActor(units, rules) {
-    const racers = units.filter(active).map(u => ({u, rate: speed(u, rules)}));
+    const racers = units.filter(active).map(u => ({u, rate: tickRate(u, rules)}));
     if (!racers.length) return null;
     let first, time = Infinity;
     for (const {u, rate} of racers) {
@@ -150,27 +166,30 @@
   }
 
   function baseStat(row, key, side, rules) {
-    const mastered = side === 'P' && row.weapon_type && (key === 'atk' || key === 'inte');
-    const wm = mastered ? (row.wm_lv || 0) * rules.wmBonusPerLv : 0;
     const base = row[key] || 0;
-    return base + base * wm / 100;
+    if (side !== 'P' || !row.weapon_type) return base;
+    const weapon = row.weapon_stats ? row.weapon_stats[key] || 0 :
+      (key === 'atk' || key === 'inte' ? base : 0);
+    return base + weapon * (row.wm_lv || 0) * rules.wmBonusPerLv / 100;
   }
   function buildUnit(row, side, slot, uid, payload, rules) {
     // The wire format already includes gear and the resolved resist/weapon rows.
     const weapon = row.weapon_type ?? (side === 'E' ? row.best_weapon_type : 0) ?? 0;
     const [critRate, critDmg] = payload.crit?.[weapon] || critBase[weapon] || critBase[0];
     const stats = {};
+    const maxHp = baseStat(row,'hp',side,rules);
     for (const name of statNames.slice(2,7)) stats[name] = baseStat(row,name,side,rules);
     return {
       uid, side, slot, ref: (side === 'P' ? row.t_character_id : row.m_enemy_id) ?? slot,
       character_type: row.character_type || 0, gender: row.gender || 0,
       weapon_type: weapon, best_weapon_type: row.best_weapon_type ?? weapon,
-      maxHp: row.hp, hp: row.hp, sp: clamp(rules.initSp, 0, rules.maxSp),
+      maxHp, hp: maxHp, sp: clamp(rules.initSp, 0, rules.maxSp),
       stats, critRate, critDmg, attr: row.attr || [0,0,0,0], resist: row.resist || [0,0,0,0],
       pos: 0, prio: row.prio || 0, buffs: [], ailments: [], guard: false,
+      carrying: [], carried: false, carriedBy: null, liftsThisTurn: 0,
       commands: (row.commands || []).filter(Boolean).map(c => Array.isArray(c) ?
         {id:c[0], lv:c[1]} : typeof c === 'number' ? {id:c, lv:1} : c).filter(c => c.id),
-      alive: row.hp > 0, turns: 0, aiUses: {}, angryFired: [], hitSinceTurn: false
+      alive: maxHp > 0, turns: 0, aiUses: {}, angryFired: [], hitSinceTurn: false
     };
   }
 
@@ -234,7 +253,7 @@
     const stats = state.stats;
     const unit = id => typeof id === 'string' ? state.units.find(u => u.uid === id) : id;
     const alive = side => state.units.filter(u => u.side === side && u.alive);
-    const enemies = u => alive(u.side === 'P' ? 'E' : 'P');
+    const enemies = u => alive(u.side === 'P' ? 'E' : 'P').filter(active);
     const info = u => u.side === 'E' ? payload.enemies[u.ref] :
       payload.party.find(p => p?.uid === u.uid || p?.t_character_id === u.ref) || payload.party[u.slot - 1];
     const getStat = (u, p) => stat(u, p, rules);
@@ -255,6 +274,7 @@
       } else if (ev.t === 'ko') {
         const dst = unit(ev.uid);
         if (dst.side === 'P' && !stats.kos.includes(dst.uid)) stats.kos.push(dst.uid);
+        dissolveTower(dst,'base_ko');
         evilities(4,dst);
       } else if (ev.t === 'ailment') {
         const counts = unit(ev.dst).side === 'P' ? stats.suffered : stats.inflicted;
@@ -323,8 +343,17 @@
       u.hp += amount;
       return emit({t:'heal', dst:u.uid, amount});
     }
-    function damage(src, dst, amount, detail = {}) {
-      if (!dst.alive) return;
+    function dissolveTower(base, reason) {
+      if (!base.carrying?.length) return;
+      for (const id of base.carrying) {
+        const u = unit(id);
+        u.carried = false;
+        u.carriedBy = null;
+      }
+      base.carrying = [];
+      emit({t:'tower_dissolve', base:base.uid, reason});
+    }
+    function applyHit(src, dst, amount, detail) {
       amount = Math.max(0, Math.floor(amount));
       // HEAL_OVER shields absorb incoming damage before ordinary HP.
       const absorbed = Math.min(dst.hpOver || 0, amount);
@@ -337,6 +366,10 @@
       }
       emit({t:'damage', src:src.uid, dst:dst.uid, amount, hit:0, hits:1,
         crit:false, attr:0, weak:false, ...detail});
+    }
+    function damage(src, dst, amount, detail = {}) {
+      if (!dst.alive) return;
+      applyHit(src,dst,amount,detail);
       if (!dst.alive) emit({t:'ko', uid:dst.uid});
     }
     function attack(src, dst, opts = {}, detail = {}) {
@@ -370,7 +403,7 @@
     }
     function evilityTargets(owner, ev) {
       const t = ev.target, params = list(ev.target_params);
-      const group = [11,12,13,14,19,20,25,30,31].includes(t) ? enemies(owner) : alive(owner.side);
+      const group = [11,12,13,14,19,20,25,30,31].includes(t) ? enemies(owner) : alive(owner.side).filter(active);
       switch (t) {
         case 1: case 11: return group;
         case 9: return owner.alive ? [owner] : [];
@@ -379,7 +412,7 @@
         case 4: case 14: return group.filter(u => params.includes(u.weapon_type));
         case 24: case 25: return group.filter(u => params.includes(u.best_weapon_type));
         case 17: case 18: case 19: case 20: {
-          const time = u => (1000 - u.pos) / speed(u, rules);
+          const time = u => (1000 - u.pos) / tickRate(u, rules);
           const dir = t === 17 || t === 19 ? 1 : -1;
           return group.filter(active).sort((a,b) => dir * (time(a)-time(b)) || priority(a,b)).slice(0,1);
         }
@@ -402,7 +435,7 @@
             const duration = turns[i] ?? turns[0] ?? 0;
             const pct = value * sign;
             if (p === 1) {
-              const hpDelta = Math.max(1 - u.maxHp, Math.round(info(u).hp * pct / 100));
+              const hpDelta = Math.max(1 - u.maxHp, Math.round(baseStat(info(u),'hp',u.side,rules) * pct / 100));
               u.maxHp += hpDelta;
               u.hp = clamp(u.hp + hpDelta, 1, u.maxHp);
               if (duration) addBuff(u,p,pct,duration,{hpDelta});
@@ -463,7 +496,7 @@
     }
 
     function targetsFor(actor, kind, selected) {
-      const choices = kind === 5 ? [actor] : kind === 3 || kind === 4 ? alive(actor.side) : enemies(actor);
+      const choices = kind === 5 ? [actor] : kind === 3 || kind === 4 ? alive(actor.side).filter(active) : enemies(actor);
       if (kind === 2 || kind === 4 || kind === 5) return choices;
       const chosen = choices.find(u => u.uid === selected) || (kind === 3 ? actor : choices[0]);
       return chosen ? [chosen] : [];
@@ -484,20 +517,32 @@
       return {type:'skill', commandId:slot.id, targetKind:cmd?.targets?.[0] || 1,
         usable:!reason, ...(reason && {reason}), ...(cmd && {sp:cmd.sp, rank:cmd.rank})};
     }
-    function partners(actor) {
+    function liftable(actor) {
       return alive(actor.side).filter(u => u !== actor && active(u) && !disabled(u));
     }
     function pending() {
       if (state.result) return {kind:'end', result:state.result};
       const actor = unit(state.actor);
-      const options = [{type:'attack', targetKind:1, usable:true},
-        ...actor.commands.map(slot => skillOption(actor, slot))];
-      if (rules.enableTeamAttack) {
-        const usable = partners(actor).length > 0;
-        options.push({type:'team', targetKind:1, usable, ...(!usable && {reason:'NO_PARTNER'})});
+      const options = [];
+      const carrying = !advanced.execute && actor.carrying.length > 0;
+      if (carrying) {
+        options.push({type:'tower', targetKind:1, usable:true, stackSize:1 + actor.carrying.length});
+      } else {
+        options.push({type:'attack', targetKind:1, usable:true},
+          ...actor.commands.map(slot => skillOption(actor, slot)));
+        if (rules.enableTeamAttack) {
+          const usable = liftable(actor).length > 0;
+          options.push({type:'team', targetKind:1, usable, ...(!usable && {reason:'NO_PARTNER'})});
+        }
       }
-      if (rules.enableGuard) options.push({type:'guard', targetKind:0, usable:true});
-      if (advanced.options) options.push(...advanced.options(state, actor, sim));
+      if (!advanced.execute && rules.enableTower && actor.side === 'P') {
+        const reason = actor.liftsThisTurn >= rules.maxLiftsPerTurn ? 'LIFT_LIMIT' :
+          liftable(actor).length ? null : 'NO_ALLY';
+        options.push({type:'lift', targetKind:3, usable:!reason, ...(reason && {reason})});
+      }
+      if (carrying) options.push({type:'unlift', targetKind:0, usable:true});
+      else if (rules.enableGuard) options.push({type:'guard', targetKind:0, usable:true});
+      if (advanced.execute && advanced.options) options.push(...advanced.options(state, actor, sim));
       options.push({type:'retreat', targetKind:0, usable:true});
       return {kind:'input', actor:actor.uid, options};
     }
@@ -507,13 +552,17 @@
       const opt = pending().options.find(o => o.type === action.type &&
         (o.type !== 'skill' || o.commandId === action.commandId));
       if (!opt?.usable) throw new InvalidAction(opt?.reason || 'INVALID_COMMAND');
-      if (['lift','tower','throw'].includes(action.type)) {
-        if (!advanced.execute || advanced.validate?.(state, actor, action, sim) === false)
+      if (advanced.execute && ['lift','tower','throw'].includes(action.type)) {
+        if (advanced.validate?.(state, actor, action, sim) === false)
           throw new InvalidAction('INVALID_ADVANCED_ACTION');
         return;
       }
+      if (action.type === 'lift') {
+        if (!liftable(actor).some(u => u.uid === action.target)) throw new InvalidAction('INVALID_TARGET');
+        return;
+      }
       if (action.type === 'team') {
-        const ids = action.partners, legal = partners(actor).map(u => u.uid);
+        const ids = action.partners, legal = liftable(actor).map(u => u.uid);
         if (!Array.isArray(ids) || ids.length < 1 || ids.length > 2 || new Set(ids).size !== ids.length ||
             ids.some(id => !legal.includes(id))) throw new InvalidAction('INVALID_PARTNERS');
       }
@@ -560,10 +609,42 @@
         }
       }
     }
+    function lift(actor, target) {
+      const stack = [target.uid,...target.carrying];
+      target.carrying = [];
+      actor.carrying.push(...stack);
+      for (const id of stack) {
+        const u = unit(id);
+        u.carried = true;
+        u.carriedBy = actor.uid;
+      }
+      actor.liftsThisTurn++;
+      emit({t:'lift', actor:actor.uid, target:target.uid, stack:[actor.uid,...actor.carrying]});
+    }
+    function towerAttack(actor, dst) {
+      const members = [actor,...actor.carrying.map(unit)];
+      // Tower Attack uses kind:'tower' (like kind:'team'), so base all/single/attr buffs apply while normal-attack-only ('attack') and skill-only ('command') buffs do not.
+      const results = members.map(m => calculate(m,dst,{kind:'tower',damageUpSource:actor}));
+      const total = results.reduce((sum,r) => sum + r.total,0);
+      const crit = results.some(r => r.crit);
+      const hits = members.length, base = Math.floor(total / hits), rem = total % hits;
+      // Resolve every popup, even after lethal damage, before dispatching the single KO.
+      for (let hit = 0; hit < hits; hit++) {
+        applyHit(actor,dst,base + (hit < rem ? 1 : 0),{hit,hits,crit,tower:true});
+      }
+      if (!dst.alive) emit({t:'ko',uid:dst.uid});
+    }
     function execute(actor, action) {
       state.phase = 'ExecCommand';
       const type = action.type;
       emit({t:'command', actor:actor.uid, commandId:action.commandId ?? null, kind:type});
+      if (!advanced.execute && (type === 'lift' || type === 'unlift')) {
+        if (type === 'lift') lift(actor,unit(action.target));
+        else dissolveTower(actor,'unlift');
+        state.phase = 'SelectCommand';
+        return;
+      }
+      if (!advanced.execute && type === 'tower') return towerAttack(actor,unit(action.target));
       switch (type) {
         case 'skill': {
           const slot = actor.commands.find(c => c.id === action.commandId);
@@ -588,6 +669,7 @@
           for (const member of members) {
             if (dst.alive) attack(member,dst,{kind:'team', power:100 + rules.teamBonusPct * (members.length - 1)});
             if (member !== actor) shiftGauge(member,-rules.partnerGaugeCost);
+            if (rules.teamSpPerMember) changeSp(member,members.length * rules.teamSpPerMember);
           }
           break;
         }
@@ -602,25 +684,33 @@
       const foes = enemies(actor);
       if (chosen?.type === 'skill' && !has(actor,4)) {
         const cmd = skill(actor,chosen.commandId,chosen.commandLv ?? actor.commands.find(c => c.id === chosen.commandId)?.lv);
-        if (isExecutable(cmd) && (!rules.enemyUsesSp || actor.sp >= cmd.sp)) return chosen;
+        const kind = cmd?.targets?.[0] || 1;
+        const legal = kind === 1 ? foes : kind === 3 ? alive(actor.side).filter(active) : null;
+        if (isExecutable(cmd) && (!rules.enemyUsesSp || actor.sp >= cmd.sp) &&
+            (!legal || legal.some(u => u.uid === chosen.target))) return chosen;
       }
       if (chosen?.type === 'attack' && foes.some(u => u.uid === chosen.target)) return chosen;
       return {type:'attack',actor:actor.uid,target:foes[Math.floor(random() * foes.length)].uid};
     }
     function autoAction() {
       if (state.phase !== 'SelectCommand') return null;
-      if (ai.autoAction) {
+      const actor = unit(state.actor);
+      const carrying = !advanced.execute && actor.carrying.length > 0;
+      if (!carrying && ai.autoAction) {
         const copy = clone({...state,log:[]});
         copy.log = state.log.slice();
         const view = engine(payload,seed,rules,waves,copy);
         const chosen = ai.autoAction(copy,view.unit(copy.actor),view);
         if (chosen) return chosen;
       }
-      const actor = unit(state.actor);
-      return {type:'attack',actor:actor.uid,target:enemies(actor).sort((a,b) => a.hp - b.hp)[0].uid};
+      return {type:carrying ? 'tower' : 'attack',actor:actor.uid,
+        target:enemies(actor).sort((a,b) => a.hp - b.hp)[0].uid};
     }
 
     function spawn(index) {
+      if (index > 0) {
+        for (const u of state.units) if (u.carrying?.length) dissolveTower(u,'wave');
+      }
       const wave = waves[index];
       state.wave = wave.wave;
       state.units = state.units.filter(u => u.side === 'P');
@@ -629,13 +719,15 @@
         const row = {...payload.enemies[e.m_enemy_id],m_enemy_id:e.m_enemy_id};
         state.units.push(buildUnit(row,'E',slot,e.uid || 'e' + state.wave + '-' + slot,payload,rules));
       }
-      const maxSpeed = Math.max(...state.units.filter(active).map(u => speed(u,rules)));
+      const calibrated = rules.gaugeMode === 'disgaea_rpg';
+      const maxSpeed = calibrated ? 0 : Math.max(...state.units.filter(active).map(u => speed(u,rules)));
       for (const u of state.units) {
-        if (index > 0 && u.side === 'P') continue;
+        if (index > 0 && u.side === 'P' && (!calibrated || rules.waveResetPlayerGauge === false)) continue;
         const row = info(u);
         u.pos = row.first_strike || row.is_first_strike ? 1000 :
           u.side === 'E' && row.timeline_position >= 0 ? gauge(row.timeline_position) :
-            Math.round(500 * speed(u,rules) / maxSpeed);
+          calibrated ? clamp(Math.max(0,getStat(u,6)) * 15 - 400,0,950) :
+          Math.round(500 * speed(u,rules) / maxSpeed);
       }
       const boss = alive('E').some(u => info(u).enemy_type === 2);
       state.bgm = boss ? 'boss' : 'stage';
@@ -695,9 +787,14 @@
         emit({t:'order',uids:orderPreview()});
         state.phase = 'TurnStart';
         actor.guard = false;
+        actor.liftsThisTurn = 0;
         emit({t:'turn_start',actor:actor.uid});
         if (actor.side === 'P' || rules.enemyUsesSp) changeSp(actor,rules.turnStartSp);
-        if (has(actor,1)) damage(actor,actor,actor.maxHp * rules.poisonPct / 100);
+        if (has(actor,1)) {
+          const rawPoison = Math.floor(actor.maxHp * rules.poisonPct / 100);
+          const poisonDmg = rules.poisonCanKo ? rawPoison : Math.min(Math.max(0,actor.hp - 1),rawPoison);
+          if (poisonDmg > 0) damage(actor,actor,poisonDmg,{poison:true});
+        }
         if (actor.alive) evilities(2,actor);
         if (!actor.alive || disabled(actor)) {
           const reason = !actor.alive ? 'ko' : has(actor,2) ? 'paralyze' : 'sleep';
@@ -722,8 +819,10 @@
         else {
           const actor = unit(state.actor);
           execute(actor,action);
-          finish(actor);
-          advance();
+          if (state.phase !== 'SelectCommand') {
+            finish(actor);
+            advance();
+          }
         }
         return eventsSince(before);
       } catch (error) {
@@ -750,7 +849,7 @@
     const sim = {
       state, rules, payload, pending, act, advance, autoAction, orderPreview, endParams,
       missionFlags:() => missionFlags(state,payload), unit, info, getStat, buffSum:sum,
-      interpCommand, calcDamage:calculate, roll:random, rand:random, emit, addBuff,
+      interpCommand, baseDamage, calcDamage:calculate, roll:random, rand:random, emit, addBuff,
       applyAilment, shiftGauge, spendSp, changeSp, heal, damage, attack,
       isExecutable, isExecutableCommand:isExecutable, getCommand:id => payload.commands?.[id]
     };
@@ -811,7 +910,7 @@
     return sim;
   }
   return {
-    DEFAULT_RULES, InvalidAction, create, replay, hash, interpCommand, calcDamage, roll, isExecutable,
+    DEFAULT_RULES, InvalidAction, create, replay, hash, interpCommand, baseDamage, calcDamage, roll, isExecutable,
     registerEffect(type, handler) { effects.set(Number(type),handler); },
     registerAi(handlers) { ai = handlers || {}; },
     registerAdvanced(hooks) { advanced = hooks || {}; }
