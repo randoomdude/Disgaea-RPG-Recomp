@@ -278,6 +278,77 @@ def collect():
                 'usm_aligned': usm_aligned,
                 'usm_status': usm_status,
             }
+        images_manifest = DEST / 'images_manifest_summary.json'
+        if images_manifest.exists():
+            report = json.loads(images_manifest.read_text())
+            msg = 'Images/manifest catalog mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            im_keys = ('images_bundles', 'images_sprite_bundles', 'images_sprites',
+                       'images_texture_bundles', 'images_textures', 'texture_parity_mismatches',
+                       'images_monobehaviour_bundles', 'images_monobehaviours', 'images_game_scripts',
+                       'manifest_bundles', 'manifest_linked_bundles', 'manifest_entity_links',
+                       'manifest_code_literal_bundles')
+            im = {k: _require_nonneg_int(report, k, msg) for k in im_keys}
+            categories = report.get('manifest_categories')
+            if (not isinstance(categories, dict)
+                    or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                               for v in categories.values())):
+                raise ValueError(msg)
+            images_expected = scalar("count(*) FROM bundles WHERE bundle LIKE 'images/%'")
+            if (im['images_bundles'] != images_expected
+                    or im['manifest_bundles'] != out['bundles']
+                    or im['texture_parity_mismatches'] != 0
+                    or im['images_game_scripts'] != 0
+                    or im['manifest_linked_bundles'] > im['manifest_bundles']
+                    or im['manifest_linked_bundles'] > im['manifest_entity_links']
+                    or im['manifest_code_literal_bundles'] > im['manifest_bundles']
+                    or im['images_sprite_bundles'] > im['images_bundles']
+                    or im['images_texture_bundles'] > im['images_bundles']
+                    or im['images_monobehaviour_bundles'] > im['images_bundles']
+                    or categories.get('images') != im['images_bundles']
+                    or sum(categories.values()) != im['manifest_bundles']):
+                raise ValueError(msg)
+            anomalies = report.get('anomalies')
+            if not isinstance(anomalies, list):
+                raise ValueError(msg)
+            out['images_manifest'] = {**im, 'anomalies': len(anomalies)}
+        base_trace = DEST / 'base_trace_summary.json'
+        if base_trace.exists():
+            report = json.loads(base_trace.read_text())
+            msg = 'Base trace catalog/metadata mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            reasons = report.get('unsupported_reasons')
+            if (not isinstance(reasons, dict)
+                    or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                               for v in reasons.values())):
+                raise ValueError(msg)
+            bt_keys = ('base_files_with_controllers', 'base_controllers', 'total_clips',
+                       'total_events', 'non_empty_events', 'distinct_methods',
+                       'file_direct_matched_calls', 'file_inherited_only_calls',
+                       'file_matched_calls', 'global_csharp_matched_calls', 'unmatched_calls',
+                       'traced_default_entries', 'traced_trigger_paths', 'dispatched_calls')
+            bt = {k: _require_nonneg_int(report, k, msg) for k in bt_keys}
+            if (bt['file_direct_matched_calls'] + bt['file_inherited_only_calls'] != bt['file_matched_calls']
+                    or bt['file_matched_calls'] > bt['non_empty_events']
+                    or bt['global_csharp_matched_calls'] > bt['non_empty_events']
+                    or bt['unmatched_calls'] > bt['non_empty_events']
+                    or bt['non_empty_events'] > bt['total_events']
+                    or bt['base_files_with_controllers'] > bt['base_controllers']
+                    or ('base_assets' in out and (
+                        bt['base_controllers'] != out['base_assets']['controllers']
+                        or bt['total_clips'] != out['base_assets']['clips']
+                        or bt['total_events'] != out['base_assets']['animation_events']))):
+                raise ValueError(msg)
+            out['base_traces'] = {**bt, 'unsupported_attempts': sum(reasons.values())}
         return out
     finally:
         db.close()

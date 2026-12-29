@@ -459,7 +459,8 @@ class ProgressTests(unittest.TestCase):
                         FROM behaviours b LEFT JOIN scripts s ON 0;
                 """)
                 assets_db.executemany('INSERT INTO bundles VALUES(?, 0)',
-                                      [('sounds/bgm/b0',), *((f'b{i}',) for i in range(1, 57040))])
+                                      [('sounds/bgm/b0',), ('images/chara/1',),
+                                       *((f'b{i}',) for i in range(2, 57040))])
                 assets_db.commit()
             finally:
                 assets_db.close()
@@ -499,11 +500,26 @@ class ProgressTests(unittest.TestCase):
                          table_counts=dict(waveforms=1, crosswalk=1),
                          crosswalk=dict(total_rows=1, matched=1, missing=0),
                          usm=dict(chunk_count=1, size=32, aligned=1, status='ok'))
+            im_ok = dict(catalog='catalog', version='4.6.4', errors=[], anomalies=[],
+                         images_bundles=1, images_sprite_bundles=1, images_sprites=2,
+                         images_texture_bundles=1, images_textures=1, texture_parity_mismatches=0,
+                         images_monobehaviour_bundles=0, images_monobehaviours=0, images_game_scripts=0,
+                         manifest_bundles=57040, manifest_linked_bundles=1, manifest_entity_links=1,
+                         manifest_code_literal_bundles=0, manifest_categories={'images': 1, 'other': 57039})
+            bt_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4', errors=[],
+                         base_files_with_controllers=0, base_controllers=0, total_clips=0,
+                         total_events=0, non_empty_events=0, distinct_methods=0,
+                         file_direct_matched_calls=0, file_inherited_only_calls=0,
+                         file_matched_calls=0, global_csharp_matched_calls=0, unmatched_calls=0,
+                         traced_default_entries=0, traced_trigger_paths=0, dispatched_calls=0,
+                         unsupported_reasons={'zero-length clip': 1})
             defaults = (
                 ('ui_trace_summary.json', ui_ok, 'UI trace catalog/metadata mismatch or errors'),
                 ('prefab_summary.json', prefab_ok, 'Prefab recovery catalog/metadata mismatch or errors'),
                 ('base_assets_summary.json', base_ok, 'Base assets catalog/metadata mismatch or errors'),
                 ('audio_video_summary.json', av_ok, 'Audio/video catalog mismatch or errors'),
+                ('images_manifest_summary.json', im_ok, 'Images/manifest catalog mismatch or errors'),
+                ('base_trace_summary.json', bt_ok, 'Base trace catalog/metadata mismatch or errors'),
             )
             with patch('recovery_progress.DEST', base), patch('recovery_progress.OUT', base), \
                     patch('recovery_progress.callback_map',
@@ -521,6 +537,10 @@ class ProgressTests(unittest.TestCase):
                 self.assertEqual(result['audio_video']['waveforms'], 1)
                 self.assertEqual(result['audio_video']['crosswalk_matched'], 1)
                 self.assertEqual(result['audio_video']['usm_status'], 'ok')
+                self.assertEqual(result['images_manifest']['images_sprites'], 2)
+                self.assertEqual(result['images_manifest']['manifest_bundles'], 57040)
+                self.assertEqual(result['images_manifest']['anomalies'], 0)
+                self.assertEqual(result['base_traces']['unsupported_attempts'], 1)
 
                 for name, good, regex in defaults:
                     bad_cases = [
@@ -573,6 +593,43 @@ class ProgressTests(unittest.TestCase):
                             {**good, 'table_counts': {}},
                             {**good, 'table_counts': {'waveforms': '1', 'crosswalk': 1}},
                             {**good, 'table_counts': {'waveforms': 1, 'crosswalk': 2}},
+                        ])
+                    if name == 'images_manifest_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'images_bundles': 2},
+                            {**good, 'manifest_bundles': 10},
+                            {**good, 'texture_parity_mismatches': 1},
+                            {**good, 'images_game_scripts': 1},
+                            {**good, 'manifest_linked_bundles': 57041},
+                            {**good, 'manifest_linked_bundles': 2, 'manifest_entity_links': 1},
+                            {**good, 'manifest_code_literal_bundles': 57041},
+                            {**good, 'images_sprite_bundles': 2},
+                            {**good, 'images_sprites': True},
+                            {**good, 'images_sprites': -1},
+                            {k: v for k, v in good.items() if k != 'manifest_categories'},
+                            {**good, 'manifest_categories': []},
+                            {**good, 'manifest_categories': {'images': 1}},
+                            {**good, 'manifest_categories': {'images': 0, 'other': 57040}},
+                            {**good, 'manifest_categories': {'images': True, 'other': 57039}},
+                            {**good, 'anomalies': 0},
+                        ])
+                    if name == 'base_trace_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'base_controllers': 1},
+                            {**good, 'base_controllers': True},
+                            {**good, 'base_files_with_controllers': 1},
+                            {**good, 'total_clips': 1},
+                            {**good, 'total_events': 1, 'non_empty_events': 1},
+                            {**good, 'total_events': 1, 'non_empty_events': 2},
+                            {**good, 'file_direct_matched_calls': 1, 'file_matched_calls': 0},
+                            {**good, 'non_empty_events': 0, 'global_csharp_matched_calls': 1},
+                            {**good, 'non_empty_events': 0, 'unmatched_calls': 1},
+                            {k: v for k, v in good.items() if k != 'unsupported_reasons'},
+                            {**good, 'unsupported_reasons': []},
+                            {**good, 'unsupported_reasons': {'x': True}},
+                            {**good, 'unsupported_reasons': {'x': -1}},
                         ])
                     for idx, payload_bad in enumerate(bad_cases):
                         for fn, ok_obj, _ in defaults:

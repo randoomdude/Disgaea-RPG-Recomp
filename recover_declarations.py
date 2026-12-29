@@ -196,6 +196,152 @@ def async_builder(meta, known, index, i, methods):
     return kind if returns == {expected} else None
 
 
+def _norm_ident(name):
+    return re.sub(r'^(?:m_|_)', '', name or '').replace('_', '').lower()
+
+
+def _non_generic_owner(meta, known, index):
+    owner = byval_owner(meta, known, index)
+    if owner is None or meta.types[owner][6] >= 0:
+        return None
+    name = meta.names[owner]
+    if '`' in name or not named(name):
+        return None
+    return owner, name
+
+
+def member_evidence(meta, evidence, known, i, t, props, methods):
+    f_by_norm = defaultdict(list)
+    for f in meta.span(meta.fields, t[8], t[18]):
+        fn = meta.string(f[0])
+        if '<' in fn:
+            continue
+        norm = _norm_ident(fn)
+        if not norm:
+            continue
+        if EXCLUDED.search(fn):
+            f_by_norm[norm].append(None)
+        else:
+            f_by_norm[norm].append((fn, f[1]))
+
+    def unique_field(norm):
+        matches = f_by_norm.get(norm, ()) if norm else ()
+        if len(matches) != 1 or matches[0] is None:
+            return None
+        return matches[0]
+
+    for p in props:
+        if EXCLUDED.search(p['name']):
+            continue
+        pair = (p['getter_type'], p['setter_type'])
+        if any(k and EXCLUDED.search(k) for k in pair):
+            continue
+        kinds = {k for k in pair if named(k)}
+        if len(kinds) != 1:
+            continue
+        pk, = kinds
+        match_field = unique_field(_norm_ident(p['name']))
+        if match_field is not None:
+            _, fi = match_field
+            bo = _non_generic_owner(meta, known, fi)
+            if bo and bo[1] == pk:
+                evidence[fi][pk].add('property field')
+
+    for m in methods:
+        mname = m['name']
+        if EXCLUDED.search(mname):
+            continue
+        source = 'ctor param field' if mname == '.ctor' else 'method param field'
+        params = m.get('params', ())
+        for p in params:
+            if EXCLUDED.search(p['name']) or not named(p['type_name']):
+                continue
+            match_field = unique_field(_norm_ident(p['name']))
+            if match_field is not None:
+                _, fi = match_field
+                bo = _non_generic_owner(meta, known, fi)
+                if bo and bo[1] == p['type_name']:
+                    evidence[fi][p['type_name']].add(source)
+
+        ret = m.get('return_type')
+        if (not params and named(ret)
+                and ret != 'System.Void'
+                and mname.startswith(('Get', 'get_'))):
+            stem = mname[4:] if mname.startswith('get_') else mname[3:]
+            match_field = unique_field(_norm_ident(stem))
+            if match_field is not None:
+                _, fi = match_field
+                bo = _non_generic_owner(meta, known, fi)
+                if bo and bo[1] == ret:
+                    evidence[fi][ret].add('getter field')
+
+    if (t[6] < 0 and '`' not in meta.names[i] and named(meta.names[i])
+            and any(not EXCLUDED.search(p['name']) and p['getter_type'] == meta.names[i] for p in props)):
+        for f in meta.span(meta.fields, t[8], t[18]):
+            fn = meta.string(f[0])
+            if '<' in fn or EXCLUDED.search(fn):
+                continue
+            if (re.fullmatch(r'(?:m_|s_|_)?(?:instance|Instance|current|Current|default|Default|empty|Empty)', fn)
+                    and byval_owner(meta, known, f[1]) == i):
+                evidence[f[1]][meta.names[i]].add('self field')
+
+
+def closure_delegate_evidence(meta, evidence, known):
+    invoke_sigs = {}
+    for i, t in enumerate(meta.types):
+        if (meta.resolve(t[4]) != 'System.MulticastDelegate'
+                or t[6] >= 0 or '`' in meta.names[i]
+                or not named(meta.names[i])):
+            continue
+        _, _, methods = meta.members(i)
+        invokes = [m for m in methods if m['name'] == 'Invoke']
+        if len(invokes) != 1:
+            continue
+        inv = invokes[0]
+        sig_types = [inv['return_type'], *(p['type_name'] for p in inv['params'])]
+        if any(not k or EXCLUDED.search(k) for k in sig_types):
+            continue
+        invoke_sigs[i] = (inv['return_type'], tuple(p['type_name'] for p in inv['params']))
+
+    for i, t in enumerate(meta.types):
+        if (t[6] >= 0 or '`' in meta.names[i]
+                or EXCLUDED.search(meta.names[i])
+                or not re.search(r'(?:^|\+)<>c$', meta.names[i])):
+            continue
+        _, _, methods = meta.members(i)
+        lambdas = {}
+        dup_suffixes = set()
+        for m in methods:
+            match = re.search(r'>b__([0-9]+_[0-9]+)$', m['name'])
+            if not match:
+                continue
+            suffix = match[1]
+            if suffix in dup_suffixes or suffix in lambdas:
+                dup_suffixes.add(suffix)
+                lambdas.pop(suffix, None)
+                continue
+            sig_types = [m['return_type'], *(p['type_name'] for p in m['params'])]
+            if EXCLUDED.search(m['name']) or any(not k or EXCLUDED.search(k) for k in sig_types):
+                dup_suffixes.add(suffix)
+                continue
+            lambdas[suffix] = (m['return_type'], tuple(p['type_name'] for p in m['params']))
+        if not lambdas:
+            continue
+        for f in meta.span(meta.fields, t[8], t[18]):
+            fn = meta.string(f[0])
+            if EXCLUDED.search(fn):
+                continue
+            match = re.search(r'<>9__([0-9]+_[0-9]+)$', fn)
+            if not match:
+                continue
+            sig = lambdas.get(match[1])
+            if sig is None:
+                continue
+            bo = byval_owner(meta, known, f[1])
+            if bo in invoke_sigs and named(meta.names[bo]) and invoke_sigs[bo] == sig:
+                evidence[f[1]][meta.names[bo]].add('closure delegate')
+
+
 def field_evidence(meta, db):
     evidence = defaultdict(lambda: defaultdict(set))
     known = sorted(meta.byval)
@@ -245,7 +391,9 @@ def field_evidence(meta, db):
                     evidence[index]['System.Int32'].add('state machine state')
         if t[19]:
             event_evidence(meta, evidence, known, meta.span(events, t[10], t[19]), methods, fields)
+        member_evidence(meta, evidence, known, i, t, properties, methods)
 
+    closure_delegate_evidence(meta, evidence, known)
     default_evidence(meta, evidence, known, 7, meta.fields, 1, 'default type')
     default_evidence(meta, evidence, known, 6, meta.params, 2, 'parameter default')
     serialized_evidence(meta, db, evidence, known)
