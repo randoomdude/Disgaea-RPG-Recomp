@@ -17,6 +17,7 @@ and an internet connection can all be off. The generated links below work in a p
 - [Table inventory](.local/database/datasets.csv) and [column types](.local/database/fields.csv)
 - [Offline workflow and verification](OFFLINE.md)
 - [Windows DMM reverse-engineering and offline architecture](DMM_REVERSE_ENGINEERING.md)
+- [Decompilation progress and C# round-trip checks](RECOVERY.md)
 
 ## Launch the custom Windows client
 
