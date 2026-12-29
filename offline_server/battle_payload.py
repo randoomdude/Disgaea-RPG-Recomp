@@ -582,6 +582,9 @@ def build_battle_payload(
         stage_id = int(session["m_stage_id"])
         if m_stage_id is not None and int(m_stage_id) != stage_id:
             raise ValueError(f"Stage mismatch: session has {stage_id}, got {m_stage_id}")
+        if session.get("battle_type") in (2, 3):
+            from .endgame import build_endgame_payload
+            return build_endgame_payload(ctx, conn, session)
         stage = master.get_stage(stage_id)
         if stage is None:
             raise ValueError(f"Unknown stage: {stage_id}")

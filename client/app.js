@@ -771,12 +771,28 @@ async function townScreen(v, tok) {
 
 /* ================= STORY ================= */
 const STORY_MODES = [['stages', 'Stage Stories'], ['charas', 'Character Stories'], ['memories', 'Memories']];
-const ST = { mode: 'stages', audioKey: '', q: '', offset: 0, items: [], sel: null, talks: [], idx: 0, title: '', timer: null, req: 0, listReq: 0 };
+const ST = { mode: 'stages', audioKey: '', q: '', offset: 0, items: [], sel: null, talks: [], idx: 0, title: '', timer: null, req: 0, listReq: 0, pendingStory: null };
 function stopAuto() { if (ST.timer) { clearInterval(ST.timer); ST.timer = null; } const b = $('#vn-auto'); if (b) b.classList.remove('on'); }
+function openStageStory(stage) {
+  ST.mode = 'stages';
+  ST.q = '';
+  ST.offset = 0;
+  ST.pendingStory = {
+    mode: 'stages',
+    m_stage_id: num(stage.id),
+    m_story_id: num(stage.m_story_id),
+    title: stage.name || ('Story ' + stage.m_story_id),
+    stage_name: stage.name || '',
+    cleared: !!stage.cleared,
+  };
+  show('story');
+}
 async function storyScreen(v, tok) {
+  const pending = ST.pendingStory;
+  ST.pendingStory = null;
+  S.cleanup = () => { stopAuto(); ST.audioKey = ''; ST.req++; ST.listReq++; ST.pendingStory = null; };
   await loadPlayer(); await loadProfile();
   if (!alive(tok)) return;
-  S.cleanup = () => { stopAuto(); ST.audioKey = ''; ST.req++; ST.listReq++; };
   const tabsBar = h('div', { class: 'story-tabs' });
   const renderTabs = () => {
     clear(tabsBar);
@@ -799,6 +815,7 @@ async function storyScreen(v, tok) {
   clear(v).append(h('h2', { text: 'Story Viewer' }), h('div', { class: 'toolbar' }, tabsBar, search),
     h('div', { class: 'story-wrap' }, h('div', { id: 'st-list', class: 'list' }), h('div', { id: 'st-vn' })));
   renderVN(); loadStoryList();
+  if (pending) openStory(pending);
 }
 async function loadStoryList() {
   const box = $('#st-list'); if (!box) return; clear(box).append(spinner());
@@ -991,7 +1008,18 @@ function renderVN() {
 }
 
 /* ================= BATTLE ================= */
-const BT = { ui: null, q: '', stages: [], sel: null, info: null, deckNo: 1, sid: null, running: false, timer: null, session: null, partyIds: null, waves: [], wave: 0, foes: [], allies: [] };
+const BATTLE_MODES = [
+  ['stages', 'Stages'],
+  ['campaigns', 'Campaign & Gates'],
+  ['tower', "Overlord's Tower"],
+  ['item_world', 'Item World'],
+];
+const BT = {
+  ui: null, q: '', stages: [], sel: null, info: null, deckNo: 1, sid: null,
+  running: false, finishing: false, timer: null, session: null, partyIds: null,
+  waves: [], wave: 0, foes: [], allies: [],
+  mode: 'stages', endgameUi: null,
+};
 function stopPreview() { if (BT.timer) { clearInterval(BT.timer); BT.timer = null; } }
 function useInteractiveBattle() {
   return !!(window.BattleUI && cfgGet('battle.interactive', true) !== false);
@@ -1001,10 +1029,105 @@ function unmountBattleUi() {
   BT.ui = null;
   if (ui) ui.destroy();
 }
+function unmountEndgameUi() {
+  const ui = BT.endgameUi;
+  BT.endgameUi = null;
+  if (ui && ui.destroy) { try { ui.destroy(); } catch (_) { /* ignore */ } }
+}
 function leaveBattle() {
   unmountBattleUi();
   stopPreview();
-  BT.running = false; BT.sid = null; BT.partyIds = null; BT.session = null;
+  BT.running = false; BT.finishing = false; BT.sid = null; BT.partyIds = null; BT.session = null;
+}
+function endgameOpts() {
+  const tok = S.tok;
+  return {
+    mode: BT.mode,
+    boot: S.boot,
+    config: S.cfg,
+    decks: S.decks,
+    deckNo: BT.deckNo,
+    hasSession: !!BT.session,
+    deps: {
+      h, img, getJSON, rpc, toast,
+      onDeckChange: (n) => {
+        BT.deckNo = num(n, 1);
+        refreshEndgameUi();
+      },
+      onStartStage: (stage) => enterBattle(stage, false),
+      onSkipStage: (stage, skipNum) => skipStage(stage, skipNum),
+      onReadStory: (stage) => openStageStory(stage),
+      onStartTower: (floor) => enterTowerBattle(floor),
+      onStartItemWorld: (gear) => enterItemWorldBattle(gear),
+      onUpdated: async () => {
+        await Promise.all([loadPlayer(), loadGear()]);
+        if (alive(tok) && !BT.running && BT.mode !== 'stages') refreshEndgameUi();
+      },
+    },
+  };
+}
+function refreshEndgameUi() {
+  if (BT.endgameUi && BT.endgameUi.refresh && !BT.running && BT.mode !== 'stages') {
+    BT.endgameUi.refresh(endgameOpts());
+  }
+}
+function renderBattleModes() {
+  const bar = $('#bt-modes'); if (!bar) return; clear(bar);
+  BATTLE_MODES.forEach(([key, label]) => {
+    bar.append(h('button', {
+      type: 'button',
+      class: 'btn bt-mode' + (BT.mode === key ? ' active' : ''),
+      'aria-pressed': String(BT.mode === key),
+      disabled: !!BT.running,
+      text: label,
+      on: {
+        click: () => {
+          if (BT.running || BT.mode === key) return;
+          BT.mode = key;
+          renderBattleModes();
+          renderBattleBody();
+        },
+      },
+    }));
+  });
+}
+function renderBattleBody() {
+  const body = $('#bt-body'); if (!body) return;
+  if (BT.running) {
+    unmountEndgameUi();
+    if (!$('#bt-main', body)) {
+      clear(body).append(h('div', { id: 'bt-main', class: 'col', style: { overflow: 'auto' } }));
+    }
+    renderBattleMain();
+    return;
+  }
+  if (BT.mode === 'stages') {
+    unmountEndgameUi();
+    const search = h('input', { type: 'search', placeholder: 'Search combat stages…', value: BT.q });
+    search.addEventListener('input', debounce(() => { BT.q = search.value.trim(); loadStages(); }, 300));
+    clear(body).append(
+      h('div', { class: 'toolbar' }, search),
+      h('div', { class: 'story-wrap' },
+        h('div', { id: 'bt-list', class: 'list' }),
+        h('div', { id: 'bt-main', class: 'col', style: { overflow: 'auto' } })),
+    );
+    renderBattleMain();
+    loadStages();
+    return;
+  }
+  if (!window.EndgameUI || !window.EndgameUI.mount) {
+    unmountEndgameUi();
+    clear(body).append(empty('Endgame module unavailable.'));
+    return;
+  }
+  const opts = endgameOpts();
+  if (BT.endgameUi && BT.endgameUi.setMode && body.firstChild) {
+    BT.endgameUi.refresh(opts);
+    return;
+  }
+  unmountEndgameUi();
+  clear(body);
+  BT.endgameUi = window.EndgameUI.mount(body, opts);
 }
 async function refreshBattleStatus() {
   const tok = S.tok;
@@ -1012,6 +1135,7 @@ async function refreshBattleStatus() {
   if (!alive(tok) || BT.running) return;
   BT.session = r && r.active ? r.session : null;
   renderSession();
+  refreshEndgameUi();
 }
 async function resetSession(sid) {
   const tok = S.tok;
@@ -1024,7 +1148,7 @@ async function resetSession(sid) {
     if (!current()) return;
     leaveBattle();
     toast('Active battle changed. Your local save was kept.', 'err');
-    renderBattleMain();
+    renderBattleModes(); renderBattleBody();
     await refreshBattleStatus();
     return;
   }
@@ -1032,101 +1156,173 @@ async function resetSession(sid) {
   if (!current()) return;
   leaveBattle();
   toast('Session reset', 'ok');
-  renderSession(); renderBattleMain();
+  renderSession(); renderBattleModes(); renderBattleBody();
 }
-async function enterBattle(s, isResume) {
-  if (BT.running || (!isResume && BT.session)) return toast('A battle is already running', 'err');
-  if (!isResume && deckChars().length === 0) return toast('Build a non-empty deck in Roster first', 'err');
+async function skipStage(stage, skipNum) {
+  if (BT.running || BT.session) return toast('Finish or reset the active battle first', 'err');
+  if (deckChars().length === 0) return toast('Build a non-empty deck in Roster first', 'err');
+  const before = num(S.status.rank, 1);
+  const count = num(skipNum, 1);
+  const r = await rpc('battle/skip', { m_stage_id: num(stage.id), skip_num: count, t_deck_no: BT.deckNo });
+  await loadPlayer();
+  refreshEndgameUi();
+  showResult('Skipped ×' + count, r, before);
+}
+async function mountActiveBattle(session, meta, isResume) {
+  const tok = S.tok;
+  BT.session = session;
+  const sid = BT.sid = session.battle_session_id || session.id;
+  const btype = num(session.battle_type, 1);
+  BT.sel = meta || { id: num(session.m_stage_id), name: 'Stage ' + num(session.m_stage_id) };
+  BT.deckNo = num(session.t_deck_no) || BT.deckNo;
+  BT.partyIds = Array.isArray(session.t_character_ids) ? session.t_character_ids.slice() : null;
+  buildWaves(session.response_json);
+  if (!isResume) await loadPlayer().catch(fail);
+  if (!alive(tok)) return;
+  if (!useInteractiveBattle()) {
+    if (btype === 1 && !BT.waves.length) await loadStageInfo();
+    if (alive(tok) && BT.sid === sid) { renderBattleBody(); startPreview(); }
+    return;
+  }
+  renderBattleBody();
+  const expectedStageId = session.m_stage_id;
+  const payload = await getJSON('/client/api/battle/payload?' + qs({ session: sid }));
+  if (!alive(tok) || BT.sid !== sid) return;
+  if (num(payload?.session?.battle_session_id) !== num(sid) ||
+      num(payload?.session?.m_stage_id) !== num(expectedStageId)) {
+    throw new Error('Battle payload does not match the active session or stage');
+  }
+  const current = () => alive(tok) && BT.sid === sid;
+  const onComplete = async (endRes, simState) => {
+    if (!current()) return;
+    const rankBefore = num(S.status.rank, 1);
+    leaveBattle();
+    await Promise.all([loadPlayer(), loadGear()]).catch(fail);
+    const victory = simState && simState.result === 2;
+    if (victory && btype === 1 && meta) meta.cleared = true;
+    if (!alive(tok)) return;
+    renderSession(); renderBattleModes(); renderBattleBody();
+    showResult(victory ? 'Victory' : 'Defeat', endRes, rankBefore);
+  };
+  const onExit = async () => {
+    if (!current()) return;
+    leaveBattle();
+    renderBattleModes(); renderBattleBody();
+    await refreshBattleStatus().catch(fail);
+  };
+  const onReset = () => current() && resetSession(sid);
+  BT.ui = window.BattleUI.mount(clear($('#bt-arena')), {
+    session, payload, config: S.cfg, isResume,
+    deps: { h, img, charName, rpc, toast, audio: AUDIO, onComplete, onExit, onReset },
+  });
+}
+async function startBattleMode(method, params, btypeDefault, makeMeta) {
+  if (BT.running || BT.session) return toast('A battle is already running', 'err');
+  if (deckChars().length === 0) return toast('Build a non-empty deck in Roster first', 'err');
   const tok = S.tok;
   BT.running = true;
-  renderSession();
-  clear($('#bt-main')).append(spinner());
+  renderSession(); renderBattleModes(); renderBattleBody();
+  const mainBox = $('#bt-main');
+  if (mainBox) clear(mainBox).append(spinner());
   try {
-    if (!isResume) {
-      const r = await rpc('battle/start', { m_stage_id: num(s.id), t_deck_no: BT.deckNo });
-      if (!alive(tok)) return;
-      BT.session = { id: r.battle_session_id, battle_session_id: r.battle_session_id, m_stage_id: s.id,
-        t_deck_no: BT.deckNo, t_character_ids: r.t_character_ids, response_json: r };
-    }
-    const session = BT.session;
-    const sid = BT.sid = session.battle_session_id || session.id;
-    BT.sel = s;
-    BT.deckNo = num(session.t_deck_no) || BT.deckNo;
-    BT.partyIds = Array.isArray(session.t_character_ids) ? session.t_character_ids.slice() : null;
-    buildWaves(session.response_json);
-    if (!isResume) await loadPlayer().catch(fail);
+    const r = await rpc(method, params);
     if (!alive(tok)) return;
-    if (!useInteractiveBattle()) {
-      if (!BT.waves.length) await loadStageInfo();
-      if (alive(tok) && BT.sid === sid) { renderBattleMain(); startPreview(); }
-      return;
-    }
-    renderBattleMain();
-    const expectedStageId = session.m_stage_id;
-    const payload = await getJSON('/client/api/battle/payload?' + qs({ session: sid }));
-    if (!alive(tok) || BT.sid !== sid) return;
-    if (num(payload?.session?.battle_session_id) !== num(sid) ||
-        num(payload?.session?.m_stage_id) !== num(expectedStageId)) {
-      throw new Error('Battle payload does not match the active session or stage');
-    }
-    const current = () => alive(tok) && BT.sid === sid;
-    const onComplete = async (endRes, simState) => {
-      if (!current()) return;
-      const rankBefore = num(S.status.rank, 1);
-      leaveBattle();
-      await loadPlayer().catch(fail);
-      const victory = simState && simState.result === 2;
-      if (victory) s.cleared = true;
-      if (!alive(tok)) return;
-      renderSession(); renderBattleMain(); loadStages();
-      showResult(victory ? 'Victory' : 'Defeat', endRes, rankBefore);
+    const session = {
+      id: r.battle_session_id,
+      battle_session_id: r.battle_session_id,
+      battle_type: num(r.battle_type, btypeDefault),
+      m_stage_id: num(r.m_stage_id, num(params.m_stage_id ?? params.floor_no)),
+      t_deck_no: num(r.t_deck_no, BT.deckNo),
+      t_character_ids: r.t_character_ids,
+      response_json: r,
     };
-    const onExit = async () => {
-      if (!current()) return;
-      leaveBattle();
-      renderBattleMain();
-      await refreshBattleStatus().catch(fail);
-    };
-    const onReset = () => current() && resetSession(sid);
-    BT.ui = window.BattleUI.mount(clear($('#bt-arena')), {
-      session, payload, config: S.cfg, isResume,
-      deps: { h, img, charName, rpc, toast, audio: AUDIO, onComplete, onExit, onReset },
-    });
+    await mountActiveBattle(session, makeMeta(r, session), false);
   } catch (e) {
     if (!alive(tok)) return;
     // Preserve a successful start so a failed payload or mount can be retried.
     const session = BT.session;
     leaveBattle();
     BT.session = session;
-    renderSession(); renderBattleMain();
+    renderSession(); renderBattleModes(); renderBattleBody();
     await refreshBattleStatus().catch(fail);
     throw e;
   }
 }
+function enterBattle(s, isResume) {
+  if (!isResume) {
+    return startBattleMode('battle/start', { m_stage_id: num(s.id), t_deck_no: BT.deckNo }, 1, () => s);
+  }
+  if (BT.running) return toast('A battle is already running', 'err');
+  if (!BT.session) return toast('No active battle session to resume', 'err');
+  const tok = S.tok;
+  BT.running = true;
+  renderSession(); renderBattleModes(); renderBattleBody();
+  const mainBox = $('#bt-main');
+  if (mainBox) clear(mainBox).append(spinner());
+  return mountActiveBattle(BT.session, s, true).catch(async (e) => {
+    if (!alive(tok)) return;
+    const session = BT.session;
+    leaveBattle();
+    BT.session = session;
+    renderSession(); renderBattleModes(); renderBattleBody();
+    await refreshBattleStatus().catch(fail);
+    throw e;
+  });
+}
+const enterTowerBattle = (floor) => startBattleMode(
+  'tower/start',
+  { floor_no: num(floor.no), t_deck_no: BT.deckNo },
+  2,
+  (r, session) => ({ id: num(session.m_stage_id), name: (r.floor && r.floor.name) || floor.name || ('Floor ' + num(floor.no)) }),
+);
+const enterItemWorldBattle = (gear) => startBattleMode(
+  'item_world/start',
+  { kind: gear.kind, id: num(gear.id), t_deck_no: BT.deckNo },
+  3,
+  (r, session) => ({ id: num(session.m_stage_id), name: (r.item_world && r.item_world.name) || gear.name || 'Gear' }),
+);
 async function battleScreen(v, tok) {
   await loadPlayer(); await loadGear();
   if (!alive(tok)) return;
-  S.cleanup = leaveBattle;
+  S.cleanup = () => { leaveBattle(); unmountEndgameUi(); };
   BT.deckNo = num(S.status.deck_no) || BT.deckNo || 1;
-  const search = h('input', { type: 'search', placeholder: 'Search combat stages…', value: BT.q });
-  search.addEventListener('input', debounce(() => { BT.q = search.value.trim(); loadStages(); }, 300));
-  clear(v).append(h('h2', { text: 'Battle Sandbox' }), h('div', { id: 'bt-session' }), h('div', { class: 'toolbar' }, search),
-    h('div', { class: 'story-wrap' }, h('div', { id: 'bt-list', class: 'list' }), h('div', { id: 'bt-main', class: 'col', style: { overflow: 'auto' } })));
+  clear(v).append(
+    h('h2', { text: 'Battle Hub' }),
+    h('div', { id: 'bt-session' }),
+    h('div', { id: 'bt-modes', class: 'bt-modes' }),
+    h('div', { id: 'bt-body' }),
+  );
   await refreshBattleStatus().catch(fail);
-  if (alive(tok)) { renderBattleMain(); loadStages(); }
+  if (alive(tok)) { renderBattleModes(); renderBattleBody(); }
 }
 function renderSession() {
   const box = $('#bt-session'); if (!box) return; clear(box);
   if (!BT.session || BT.running) return;
   const sid = BT.session.battle_session_id || BT.session.id;
   const stageId = num(BT.session.m_stage_id);
+  const btype = num(BT.session.battle_type, 1);
+  const resp = BT.session.response_json || {};
+  let badge = 'ACTIVE SESSION';
+  let label = ' Stage ' + (stageId || '?');
+  let meta = { id: stageId, name: 'Stage ' + stageId };
+  if (btype === 2) {
+    badge = 'TOWER';
+    const fname = resp.floor && resp.floor.name ? ' · ' + resp.floor.name : '';
+    label = ' Floor ' + (stageId || '?') + fname;
+    meta = { id: stageId, name: (resp.floor && resp.floor.name) || ('Floor ' + stageId) };
+  } else if (btype === 3) {
+    badge = 'ITEM WORLD';
+    const gname = (resp.item_world && resp.item_world.name) || 'Gear';
+    label = ' ' + gname + ' Floor ' + (stageId || '?');
+    meta = { id: stageId, name: gname };
+  } else {
+    const found = BT.stages.find((s) => num(s.id) === stageId);
+    if (found) meta = found;
+  }
   box.append(h('div', { class: 'card row sp', style: { 'margin-bottom': '10px', 'border-color': 'var(--crimson)' } },
-    h('span', {}, h('span', { class: 'badge red', text: 'ACTIVE SESSION' }), ' Stage ' + (stageId || '?') + (sid ? ' · ' + String(sid).slice(0, 12) : '')),
+    h('span', {}, h('span', { class: 'badge red', text: badge }), label + (sid ? ' · ' + String(sid).slice(0, 12) : '')),
     h('div', { class: 'row' },
-      actBtn('Resume', 'primary small', () => {
-        const stage = BT.stages.find((s) => num(s.id) === stageId) || { id: stageId, name: 'Stage ' + stageId };
-        return enterBattle(stage, true);
-      }),
+      actBtn('Resume', 'primary small', () => enterBattle(meta, true)),
       actBtn('Reset', 'danger small', () => resetSession(sid)))));
 }
 async function loadStages() {
@@ -1148,7 +1344,7 @@ async function loadStages() {
      } } },
       h('div', { text: (s.cleared ? '✓ ' : '') + (s.name || 'Stage ' + s.id) }),
       h('div', { class: 'chips' }, h('span', { class: 'chip', text: '#' + s.id }), h('span', { class: 'chip gold', text: 'AP ' + num(s.act) }), h('span', { class: 'chip', text: 'EXP ' + num(s.exp) }),
-        h('span', { class: 'chip', text: 'Lv ' + num(s.proper_level) }), num(s.skip_flg) ? h('span', { class: 'chip', text: 'Skip' }) : null, s.cleared ? h('span', { class: 'badge green', text: 'Cleared' }) : null))));
+        h('span', { class: 'chip', text: 'Lv ' + String(s.proper_level ?? '-') }), num(s.skip_flg) ? h('span', { class: 'chip', text: 'Skip' }) : null, s.cleared ? h('span', { class: 'badge green', text: 'Cleared' }) : null))));
   } catch (e) { if ($('#bt-list')) clear(box).append(empty('Failed to load stages: ' + errMsg(e))); }
 }
 async function loadStageInfo() {
@@ -1194,35 +1390,78 @@ function renderBattleMain() {
   if (BT.running && useInteractiveBattle()) return box.append(h('div', { id: 'bt-arena' }, spinner()));
   if (!BT.sel) return box.append(empty('Select a stage to preview its enemies.'));
   const s = BT.sel;
+  const btype = BT.running ? num(BT.session && BT.session.battle_type, 1) : 1;
   const deckSel = h('select', { disabled: !!BT.running }, Array.from({ length: 10 }, (_, i) => { const d = S.decks.find((x) => num(x.deck_no) === i + 1); return h('option', { value: String(i + 1), text: 'Deck ' + (i + 1) + (d && d.name ? ' – ' + d.name : ''), selected: BT.deckNo === i + 1 }); }));
   deckSel.addEventListener('change', () => { BT.deckNo = num(deckSel.value, 1); renderBattleMain(); });
   const waves = h('div', { class: 'col' });
   if (!BT.waves.length) waves.append(h('span', { class: 'dim', text: 'No wave data available.' }));
   BT.waves.forEach((w, i) => waves.append(h('div', {}, h('b', { text: 'Wave ' + (i + 1) + ': ' }), w.map((e) => h('span', { class: 'chip', text: e.name })))));
-  const actions = h('div', { class: 'row' }, actBtn('Start Battle', 'danger', () => enterBattle(s, false)));
+  const actions = h('div', { class: 'row' });
+  const actionBtns = [];
+  const setActionLock = (locked) => actionBtns.forEach((b) => { b.disabled = locked || b.dataset.baseDisabled === '1'; });
+  const lockedBtn = (label, cls, baseDisabled, fn) => {
+    const b = h('button', { type: 'button', class: 'btn ' + cls, text: label });
+    b.dataset.baseDisabled = baseDisabled ? '1' : '0';
+    b.disabled = baseDisabled || BT.finishing;
+    b.addEventListener('click', async () => {
+      if (BT.finishing || b.disabled) return;
+      BT.finishing = true;
+      setActionLock(true);
+      const tok = S.tok, sid = BT.sid;
+      try { await fn(); }
+      catch (e) { fail(e); }
+      finally {
+        BT.finishing = false;
+        if (alive(tok) && (!sid || BT.sid === sid)) setActionLock(false);
+      }
+    });
+    actionBtns.push(b);
+    return b;
+  };
+  if (btype === 1) {
+    actions.append(lockedBtn('Start Battle', 'danger', !!BT.running, () => enterBattle(s, false)));
+  }
   const finish = async (result, label) => {
+    if (!BT.running || !BT.sid) return;
+    const tok = S.tok;
     const before = num(S.status.rank, 1);
-    const r = await rpc('battle/end', { result, m_stage_id: num(s.id), battle_session_id: BT.sid, stage_mission: result === 2 ? [1, 1, 1] : [] });
+    const stageId = num(BT.session ? BT.session.m_stage_id : s.id, num(s.id));
+    const r = await rpc('battle/end', {
+      result,
+      m_stage_id: stageId,
+      battle_session_id: BT.sid,
+      stage_mission: (result === 2 && btype === 1) ? [1, 1, 1] : [],
+    });
+    if (!alive(tok)) return;
     leaveBattle();
-    await loadPlayer(); renderBattleMain(); renderSession(); if (result === 2) { s.cleared = true; loadStages(); }
+    if (result === 2 && btype === 1) s.cleared = true;
+    await Promise.all([loadPlayer().catch(fail), loadGear().catch(fail)]);
+    if (!alive(tok)) return;
+    renderSession(); renderBattleModes(); renderBattleBody();
     showResult(label, r, before);
   };
   if (!useInteractiveBattle()) {
-    const winBtn = actBtn('Claim Win', 'gold', () => finish(2, 'Victory'));
-    const retreatBtn = actBtn('Retreat', '', () => finish(1, 'Retreated'));
-    winBtn.disabled = retreatBtn.disabled = !(BT.running && BT.sid);
-    actions.append(winBtn, retreatBtn);
-    if (BT.running) actions.append(actBtn('Reset', 'danger small', () => resetSession(BT.sid)));
+    const canFinish = !(BT.running && BT.sid);
+    actions.append(
+      lockedBtn('Claim Win', 'gold', canFinish, () => finish(2, 'Victory')),
+      lockedBtn('Retreat', '', canFinish, () => finish(1, 'Retreated')),
+    );
+    if (BT.running) actions.append(lockedBtn('Reset', 'danger small', false, () => resetSession(BT.sid)));
   }
-  actions.append(actBtn('Skip ×1', '', () => skip(1)), actBtn('Skip ×3', '', () => skip(3)));
-  const skip = async (n) => {
-    const before = num(S.status.rank, 1);
-    const r = await rpc('battle/skip', { m_stage_id: num(s.id), skip_num: n, t_deck_no: BT.deckNo });
-    await loadPlayer(); showResult('Skipped ×' + n, r, before);
-  };
+  if (btype === 1) {
+    actions.append(
+      lockedBtn('Skip ×1', '', !!BT.running, () => skipStage(s, 1)),
+      lockedBtn('Skip ×3', '', !!BT.running, () => skipStage(s, 3)),
+    );
+  }
+  const chips = btype === 2
+    ? [h('span', { class: 'badge gold', text: 'TOWER' }), h('span', { class: 'chip', text: 'Floor ' + num(BT.session && BT.session.m_stage_id, num(s.id)) })]
+    : btype === 3
+      ? [h('span', { class: 'badge gold', text: 'ITEM WORLD' }), h('span', { class: 'chip', text: 'Floor ' + num(BT.session && BT.session.m_stage_id, num(s.id)) })]
+      : [h('span', { class: 'chip gold', text: 'AP ' + num(s.act) }), h('span', { class: 'chip', text: 'EXP ' + num(s.exp) }), h('span', { class: 'chip', text: 'Proper Lv ' + String(s.proper_level ?? '-') }), num(s.skip_flg) ? h('span', { class: 'chip', text: 'Skip OK' }) : h('span', { class: 'chip', text: 'No skip' })];
   box.append(h('div', { class: 'card col' },
     h('div', { class: 'row sp' }, h('h3', { text: s.name || 'Stage ' + s.id }), h('span', { class: 'badge', text: BT.running ? 'IN BATTLE' : 'READY' })),
-    h('div', { class: 'chips' }, h('span', { class: 'chip gold', text: 'AP ' + num(s.act) }), h('span', { class: 'chip', text: 'EXP ' + num(s.exp) }), h('span', { class: 'chip', text: 'Proper Lv ' + num(s.proper_level) }), num(s.skip_flg) ? h('span', { class: 'chip', text: 'Skip OK' }) : h('span', { class: 'chip', text: 'No skip' })),
+    h('div', { class: 'chips' }, chips),
     h('div', { class: 'row' }, h('label', { text: 'Deck' }), deckSel), waves, actions),
     h('div', { id: 'bt-arena' }));
   if (BT.running && !useInteractiveBattle()) drawArena();
@@ -1266,6 +1505,67 @@ function showResult(label, r, rankBefore) {
   const rankNow = num((S.status || {}).rank, rankBefore);
   const list = (title, arr) => (Array.isArray(arr) && arr.length ? [h('h4', { text: title }), h('div', { class: 'chips' }, arr.map((e) => h('span', { class: 'chip', text: nameFromEntry(e) })))] : []);
   const learned = (r.learning_commands || []).map((e) => (typeof e === 'object' ? e : { m_command_id: e }));
+  const extra = [];
+  const buttons = [];
+  if (r.tower_floor_cleared != null) {
+    const fl = num(r.tower_floor_cleared);
+    extra.push(h('div', { class: 'eg-result-card' },
+      h('div', { class: 'row sp' },
+        h('b', { text: "Overlord's Tower — Floor " + fl + ' Cleared' }),
+        r.first_clear ? h('span', { class: 'eg-badge eg-clear', text: 'First Clear' }) : null)));
+    if (fl < 140) {
+      buttons.push({
+        label: 'Next Floor (Fl. ' + (fl + 1) + ')',
+        cls: 'gold',
+        action: () => {
+          if (S.tab === 'battle' && !BT.running && !BT.session) {
+            enterTowerBattle({ no: fl + 1, name: 'Floor ' + (fl + 1) }).catch(fail);
+          }
+        },
+      });
+    }
+  }
+  if (r.item_world_result) {
+    const iw = r.item_world_result;
+    const g = iw.gear || {};
+    const gearName = nameFromEntry(g);
+    const statRow = [['HP', 'hp'], ['ATK', 'atk'], ['DEF', 'def'], ['INT', 'inte'], ['RES', 'res'], ['SPD', 'spd']]
+      .map(([lbl, key]) => h('div', {}, lbl, h('b', { text: fmt(g[key]) })));
+    const rewardChips = [];
+    if (iw.subdued_innocent) {
+      rewardChips.push(h('span', {
+        class: 'chip gold',
+        text: 'Innocent: ' + nameOf('innocents', iw.subdued_innocent.m_innocent_id) + ' · Rank ' + iw.subdued_innocent.effect_rank,
+      }));
+    }
+    if (iw.chest_gear) {
+      rewardChips.push(h('span', {
+        class: 'chip gold',
+        text: 'Boss Chest: ' + nameFromEntry(iw.chest_gear) + ' · Rank ' + iw.chest_gear.item_rank + ' · Rarity ' + iw.chest_gear.rarity_value,
+      }));
+    }
+    extra.push(h('div', { class: 'eg-result-card' },
+      h('div', { class: 'row sp' },
+        h('b', { text: 'Item World Floor ' + iw.floor_no + ' Cleared' }),
+        iw.all_clear ? h('span', { class: 'eg-badge eg-clear', text: 'All Clear!' }) : null),
+      h('div', { class: 'row sp' },
+        h('span', { text: gearName }),
+        h('span', { class: 'dim', text: 'Lv ' + num(g.lv) + ' / ' + num(g.lv_max) })),
+      h('div', { class: 'statgrid' }, statRow),
+      rewardChips.length ? h('div', { class: 'chips' }, rewardChips) : null));
+    if (!iw.all_clear && iw.next_floor != null) {
+      buttons.push({
+        label: 'Dive Floor ' + iw.next_floor,
+        cls: 'gold',
+        action: () => {
+          if (S.tab === 'battle' && !BT.running && !BT.session) {
+            enterItemWorldBattle({ kind: iw.kind, id: g.id, name: gearName }).catch(fail);
+          }
+        },
+      });
+    }
+  }
+  buttons.push({ label: 'OK', cls: 'primary' });
   openModal({
     title: 'Battle Result — ' + label,
     body: [
@@ -1273,9 +1573,10 @@ function showResult(label, r, rankBefore) {
         h('div', { class: 'stat' }, h('small', { text: 'EXP' }), h('b', { text: '+' + fmt(r.player_exp) })),
         h('div', { class: 'stat' }, h('small', { text: 'HL' }), h('b', { text: '+' + fmt(dr.hl) })),
         h('div', { class: 'stat' }, h('small', { text: 'Rank' }), h('b', { text: rankNow > rankBefore ? rankBefore + ' → ' + rankNow + ' ▲' : String(rankNow) }))),
+      extra,
       list('Learned skills', learned), list('Characters', dr.drop_character), list('Weapons', dr.drop_weapon), list('Equipment', dr.drop_equipment), list('Items', dr.drop_list),
     ],
-    buttons: [{ label: 'OK', cls: 'primary' }],
+    buttons,
   });
   if (label === 'Victory' || label.startsWith('Skipped')) AUDIO.playBgm('bgm_battle_result');
   if (rankNow > rankBefore) AUDIO.playSe('jingle_rank_up');
@@ -1371,7 +1672,7 @@ function resetSave() {
       if (inp.value.trim() !== 'RESET') { toast('Type RESET to confirm', 'err'); return false; }
       await adminPost('/admin/reset', {});
       RO.sel = null; RO.draft = null; RO.progTab = 'train';
-      BT.sel = null; ST.sel = null; ST.mode = 'stages'; ST.offset = 0; ST.talks = []; ST.idx = 0; ST.title = ''; SM.picked = {};
+      BT.sel = null; BT.finishing = false; BT.mode = 'stages'; ST.sel = null; ST.mode = 'stages'; ST.offset = 0; ST.talks = []; ST.idx = 0; ST.title = ''; ST.pendingStory = null; SM.picked = {};
       S.presentsCount = 0; S.innocents = []; S.customizeCache = null; S.townSubtab = 'presents';
       await loadProfile(); await loadPlayer(); toast('Save reset', 'ok'); show('home');
     } }],

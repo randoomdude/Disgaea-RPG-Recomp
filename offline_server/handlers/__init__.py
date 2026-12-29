@@ -4,14 +4,14 @@ from __future__ import annotations
 from typing import Callable
 
 from ..rpc import ApiError, AppContext
-from . import battle, boot, deck, equipment, gacha, home, present, roster, story, stubs, town
+from . import battle, boot, deck, endgame, equipment, gacha, home, present, roster, story, stubs, town
 
 Handler = Callable[[AppContext, dict], dict]
 
 
 def build_registry() -> dict[str, Handler]:
     registry: dict[str, Handler] = dict(stubs.build_stubs())
-    for module in (boot, home, gacha, roster, present, deck, equipment, story, battle, town):
+    for module in (boot, home, gacha, roster, present, deck, equipment, story, battle, town, endgame):
         registry.update(module.HANDLERS)
     # Generic pulls: never override a specialized handler.
     for method, handler in home.PULL_HANDLERS.items():

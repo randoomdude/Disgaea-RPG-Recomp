@@ -161,7 +161,7 @@ def level_up(ctx, params):
         stats = {stat: base[stat + "_min"] + base[stat + "_per_stage"] * (level - 1)
                  for stat in battle_engine._STATS}
         update = save.update_weapon if kind == "weapon" else save.update_equipment
-        gear = update(conn, delta, row["id"], lv=level, stage=row["stage"] + steps, **stats)
+        gear = update(conn, delta, row["id"], lv=level, **stats)
         return dict(after_gear=gear, hl_spent=cost, steps=steps, after_t_data=delta.to_update_player_data())
 
 

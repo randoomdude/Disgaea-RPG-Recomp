@@ -323,13 +323,166 @@ def _town_view(ctx, route, query, param):
     return _json(200, data)
 
 
+_EPISODE_LABELS = {
+    1: "Main Story",
+    2: "Disgaea History",
+    3: "Dark Gates",
+    4: "Events",
+    5: "Memory Events",
+    6: "Extra",
+    7: "Abyss Gate",
+    8: "Research",
+    9: "Special",
+}
+
+
+def _campaign_tables(master):
+    episodes = _master_rows(master, "SELECT id,episode_type,no,name FROM m_episode "
+                                    "ORDER BY episode_type,no,id")
+    areas_by_ep = _master_rows(master, "SELECT id,m_episode_id,name,heading,description,bg_id,sort "
+                                       "FROM m_area ORDER BY m_episode_id,sort,id",
+                               group="m_episode_id")
+    stages_by_area = _master_rows(master, "SELECT id,m_area_id,name,rank,proper_level,act,exp,"
+                                          "skip_flg,bg_id,m_story_id,no,sort FROM m_stage "
+                                          "ORDER BY m_area_id,no,sort,id",
+                                  group="m_area_id")
+    enemies = _lookups(master)[2]
+    return episodes, areas_by_ep, stages_by_area, enemies
+
+
+def _stage_maps(conn):
+    clears = {(r["m_stage_id"], r["rank"]): r for r in _many(conn, "t_clear_stage")}
+    missions = {(r["m_stage_id"], r["rank"]): r for r in _many(conn, "t_stage_mission")}
+    return clears, missions
+
+
+def _stage_entry(row, enemies, clears, missions):
+    key = (row["id"], row["rank"])
+    clear = clears.get(key, {})
+    mission = missions.get(key, {})
+    return dict(
+        _pick(row, "id name rank proper_level act exp skip_flg bg_id m_story_id"),
+        is_combat=bool(not row["m_story_id"] and row["id"] in enemies),
+        cleared=bool(clear.get("clear_flg") and not clear.get("del_flg")),
+        clear_num=clear.get("clear_num", 0),
+        missions_cleared=sum(1 for k in ("clear_flg_1", "clear_flg_2", "clear_flg_3")
+                             if mission.get(k)),
+    )
+
+
+def _campaigns_page(ctx, conn, episode_type, q, page):
+    episodes, areas_by_ep, stages_by_area, enemies = _campaign_tables(ctx.master)
+    clears, _ = _stage_maps(conn)
+    cleared_episodes = set()
+    for row in _many(conn, "t_clear_episodes"):
+        cleared_episodes.update(row.get("m_episode_ids", ()))
+    counts = {t: 0 for t in _EPISODE_LABELS}
+    matched = []
+    for ep in episodes.values():
+        etype = ep["episode_type"]
+        if etype in counts:
+            counts[etype] += 1
+        if episode_type is not None and etype != episode_type:
+            continue
+        if q and q not in str(ep["id"]) and q not in ep["name"].casefold():
+            continue
+        matched.append(ep)
+    categories = [dict(episode_type=t, label=label, count=counts[t])
+                  for t, label in _EPISODE_LABELS.items()]
+    results = []
+    for ep in matched[page]:
+        areas = areas_by_ep.get(ep["id"], ())
+        stage_count = 0
+        combat_count = 0
+        cleared_count = 0
+        for area in areas:
+            for st in stages_by_area.get(area["id"], ()):
+                stage_count += 1
+                if not st["m_story_id"] and st["id"] in enemies:
+                    combat_count += 1
+                clear = clears.get((st["id"], st["rank"]), {})
+                if clear.get("clear_flg") and not clear.get("del_flg"):
+                    cleared_count += 1
+        results.append(dict(
+            _pick(ep, "id episode_type no name"),
+            area_count=len(areas),
+            stage_count=stage_count,
+            combat_stage_count=combat_count,
+            cleared_count=cleared_count,
+            cleared=ep["id"] in cleared_episodes,
+        ))
+    return dict(categories=categories, total=len(matched), episodes=results)
+
+
+def _episode_detail(ctx, conn, episode_id):
+    episodes, areas_by_ep, stages_by_area, enemies = _campaign_tables(ctx.master)
+    ep = episodes.get(episode_id)
+    if not ep:
+        return _json(404, {"error": "Unknown episode"})
+    clears, missions = _stage_maps(conn)
+    areas = []
+    for area in areas_by_ep.get(episode_id, ()):
+        stages = [_stage_entry(st, enemies, clears, missions)
+                  for st in stages_by_area.get(area["id"], ())]
+        areas.append(dict(_pick(area, "id name heading description bg_id"), stages=stages))
+    return _json(200, dict(episode=_pick(ep, "id episode_type no name"), areas=areas))
+
+
+def _gates_view(ctx, conn):
+    _, _, stages_by_area, enemies = _campaign_tables(ctx.master)
+    gate_rows = _master_rows(
+        ctx.master,
+        "SELECT g.id,g.m_area_id,g.m_item_id,g.max_count,g.max_use_item,a.name "
+        "FROM m_gate g JOIN m_area a ON a.id=g.m_area_id ORDER BY g.id",
+    )
+    clears, missions = _stage_maps(conn)
+    saved_gates = {r["m_area_id"]: r for r in _many(conn, "t_gate")}
+    key_item = ctx.save.get_item(conn, 1401) or {}
+    gates = []
+    for row in gate_rows.values():
+        state = saved_gates.get(row["m_area_id"], {})
+        stages = [_stage_entry(st, enemies, clears, missions)
+                  for st in stages_by_area.get(row["m_area_id"], ())]
+        gates.append(dict(
+            _pick(row, "id m_area_id m_item_id name max_count max_use_item"),
+            use_item_num=state.get("use_item_num", 0),
+            use_item_at=state.get("use_item_at", ""),
+            stages=stages,
+        ))
+    return dict(gate_keys=key_item.get("num", 0), gates=gates)
+
+
+def _campaign_view(ctx, route, query, param):
+    try:
+        if route.startswith("episode/"):
+            episode_id = _integer(route.split("/", 1)[1])
+        elif route == "campaigns":
+            limit = _integer(query.get("limit", "60"), maximum=200)
+            offset = _integer(query.get("offset", "0"), minimum=0)
+            page = slice(offset, offset + limit)
+            q = param("q").strip().casefold()
+            episode_type = (_integer(query["episode_type"], minimum=1, maximum=9)
+                            if "episode_type" in query else None)
+    except ValueError:
+        return _json(400, {"error": "Invalid ID, filter, or pagination"})
+
+    with ctx.lock, ctx.save.tx() as (conn, _):
+        if route.startswith("episode/"):
+            return _episode_detail(ctx, conn, episode_id)
+        if route == "gates":
+            return _json(200, _gates_view(ctx, conn))
+        return _json(200, _campaigns_page(ctx, conn, episode_type, q, page))
+
+
 def handle_client_api(ctx: AppContext, assets: AssetBridge, method: str, path: str,
                       query: dict, audio=None) -> tuple[int, str, bytes]:
     route = path.removeprefix("/client/api/")
     town = route in ("character_stories", "memories", "town/customize", "codex") or route.startswith(
         ("character_story/", "progression/"))
+    campaign = route in ("campaigns", "gates") or route.startswith("episode/")
     if not path.startswith("/client/api/") or (
-            not town and route not in ("bootstrap", "banners", "stories", "stages", "battle/payload")
+            not town and not campaign
+            and route not in ("bootstrap", "banners", "stories", "stages", "battle/payload")
             and not route.startswith("story/")):
         return _json(404, {"error": "Unknown route"})
     if method != "GET":
@@ -364,6 +517,8 @@ def handle_client_api(ctx: AppContext, assets: AssetBridge, method: str, path: s
 
     if town:
         return _town_view(ctx, route, query, param)
+    if campaign:
+        return _campaign_view(ctx, route, query, param)
 
     try:
         limit = max(1, min(200, int(param("limit", 50 if route == "stories" else 40))))

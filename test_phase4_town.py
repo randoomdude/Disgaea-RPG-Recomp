@@ -166,7 +166,7 @@ class TownTests(unittest.TestCase):
             reply = self.rpc("equipment/level_up", kind=kind, id=iid, steps=100)
             gear = reply["after_gear"]
             self.assertEqual(gear["lv"], rows[0]["lv_max"])
-            self.assertEqual(gear["stage"], 1 + reply["steps"])
+            self.assertEqual(gear["stage"], 1)
             self.assertEqual(reply["hl_spent"], 200 * base["item_rank"] * (gear["lv"] - 1))
             for stat in ("hp", "atk", "def", "inte", "res", "spd"):
                 self.assertEqual(gear[stat], base[stat + "_min"] + base[stat + "_per_stage"] * (gear["lv"] - 1))

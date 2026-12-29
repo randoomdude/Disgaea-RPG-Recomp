@@ -190,6 +190,8 @@ def start_battle(ctx, conn, delta, *, m_stage_id: int, t_deck_no: int = 0,
     _require(not save.get_active_battle_session(conn), "Active battle session exists")
     stage = _stage(ctx, m_stage_id)
     _number(battle_type)
+    # Only the dedicated starts may create sessions with endgame reward metadata.
+    _require(battle_type not in (2, 3), "Use tower/start or item_world/start")
     if act is not None:
         _number(act)
     _require(request_params is None or isinstance(request_params, dict), "Invalid battle parameters")
@@ -389,6 +391,11 @@ def end_battle(ctx, conn, delta, *, result: int, m_stage_id: int | None = None,
     _require(common_battle_result is None or isinstance(common_battle_result, dict), "Invalid result data")
     flags = [] if stage_mission is None else stage_mission
     _require(isinstance(flags, list) and all(type(v) is int and v >= 0 for v in flags), "Invalid missions")
+    if session["battle_type"] in (2, 3):
+        from . import endgame
+        _require(all(v < 2**63 for v in flags), "Invalid missions")
+        finish = endgame.end_tower_battle if session["battle_type"] == 2 else endgame.end_item_world_battle
+        return finish(ctx, conn, delta, session, result, common_battle_result)
     stage = _stage(ctx, sid)
     boosts = _active_boosts(conn)
     base_exp = int(stage["exp"] * ctx.config.battle.exp_multiplier) if result == 2 else 0
