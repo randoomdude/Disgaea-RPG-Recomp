@@ -225,6 +225,29 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in dest.iterdir()), ['a.sqlite3', 'c.sqlite3'])
             self.assertTrue(src_c.is_file())
 
+    def test_publish_atomic_set_ignores_backup_unlink_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage, dest = root / 'stage', root / 'dest'
+            stage.mkdir()
+            dest.mkdir()
+            existing = dest / 'a.sqlite3'
+            existing.write_bytes(b'old-a')
+            src = stage / 'a.sqlite3'
+            src.write_bytes(b'new-a')
+            real_unlink = Path.unlink
+
+            def failing_unlink(self_path, missing_ok=False):
+                if self_path.suffix == '.bak':
+                    raise OSError('locked backup')
+                return real_unlink(self_path, missing_ok=missing_ok)
+
+            with patch.object(Path, 'unlink', autospec=True, side_effect=failing_unlink):
+                media.publish_atomic_set([(src, existing)])
+
+            self.assertEqual(existing.read_bytes(), b'new-a')
+            self.assertEqual(len(list(dest.glob('*.bak'))), 1)
+
 
 class InstalledRecoveryTests(unittest.TestCase):
     @classmethod

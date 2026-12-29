@@ -161,6 +161,37 @@ def collect():
             if report['catalog'] != code['dmm_catalog']:
                 raise ValueError('Battle program catalog mismatch')
             out['battle_traces'] = report['counts']
+        ui_trace = DEST / 'ui_trace_summary.json'
+        if ui_trace.exists():
+            report = json.loads(ui_trace.read_text())
+            if (report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('errors') != []
+                    or not isinstance(report.get('unsupported_reasons'), dict)
+                    or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                               for v in report['unsupported_reasons'].values())):
+                raise ValueError('UI trace catalog/metadata mismatch or errors')
+            ui_keys = ('ui_bundles', 'ui_controllers', 'static_overlap_controllers', 'total_events',
+                       'non_empty_events', 'distinct_methods', 'bundle_direct_matched_calls',
+                       'bundle_inherited_only_calls', 'bundle_matched_calls',
+                       'global_csharp_matched_calls', 'unmatched_calls', 'traced_default_entries',
+                       'traced_trigger_paths', 'dispatched_calls')
+            out['ui_traces'] = {
+                **{k: report[k] for k in ui_keys},
+                'unsupported_attempts': sum(report['unsupported_reasons'].values()),
+            }
+        prefabs = DEST / 'prefab_summary.json'
+        if prefabs.exists():
+            report = json.loads(prefabs.read_text())
+            if (report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('errors') != []):
+                raise ValueError('Prefab recovery catalog/metadata mismatch or errors')
+            prefab_keys = ('bundles', 'target_components', 'decoded', 'header_only', 'missing_layout',
+                           'unverified_hash', 'game_components', 'game_decoded', 'ui_event_components',
+                           'event_calls', 'direct_calls', 'inherited_calls', 'resolved_calls',
+                           'null_target_calls', 'unmatched_non_null_calls')
+            out['prefab_recovery'] = {k: report[k] for k in prefab_keys}
         return out
     finally:
         db.close()

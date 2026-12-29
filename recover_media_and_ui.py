@@ -385,7 +385,10 @@ def publish_atomic_set(staged_to_dest):
         raise
 
     for _, backup in backups:
-        backup.unlink(missing_ok=True)
+        try:
+            backup.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def build(workers):

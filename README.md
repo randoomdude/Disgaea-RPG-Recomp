@@ -4,7 +4,7 @@
 
 ## Project progress
 
-Snapshot as of December 28, 2026. This project tracks two separate efforts: a playable offline server + custom Windows client (**Phases 1–5 complete**) and a Windows DMM 4.6.4 reverse-engineering / recovery audit (see [RECOVERY.md](RECOVERY.md)).
+Snapshot as of December 29, 2026. This project tracks two separate efforts: a playable offline server + custom Windows client (**Phases 1–5 complete**) and a Windows DMM 4.6.4 reverse-engineering / recovery audit (see [RECOVERY.md](RECOVERY.md)).
 
 ### Playable offline server & Windows client (Phases 1–5 complete)
 
@@ -17,7 +17,7 @@ Snapshot as of December 28, 2026. This project tracks two separate efforts: a pl
 | **Phase 4 — Character Progression & Town Facilities** | Complete | 4-tab Roster progression (`progression_ui.js`: Train/Rebirth, Awakening/NE Retrofit, Mana/Weapon Mastery, Skill Loadout/Leveling), 7-tab Town hub (`town_ui.js`: Presents, Rosen Queen Shop, Gear & Innocents Workshop, Hospital, Dark Assembly, Home Customization, Codex), and 3-tab Story Viewer (Stage Stories, Character Stories, Memories) |
 | **Phase 5 — Endgame Modes & Battle Hub** | Complete | 4-mode Battle Hub (`endgame_ui.js`: Stages, Campaign & Dark Gates browser across 593 episodes / 20,876 stages with Gate Key unlocks, 140-floor Overlord's Tower, 100-floor Item World with Resident Innocents & Item General/King/God Boss Chests), unified session Resume & Quick Preview across `battle_type` 1/2/3 |
 
-Verified checks: **299 / 299** Python tests (19 modules) and **152 / 152** JavaScript tests (6 suites) passing; `0` external `http(s)://` literals and `0` `innerHTML` in `client/`; `MasterData` startup ~`0.13s`.
+Verified checks: **332 / 332** Python tests (21 modules) and **152 / 152** JavaScript tests (6 suites) passing; `0` external `http(s)://` literals and `0` `innerHTML` in `client/`; `MasterData` startup ~`0.13s`.
 
 ## Screenshots
 
@@ -37,7 +37,7 @@ See [RECOVERY.md](RECOVERY.md) for methodology, weighted calculations, and exact
 
 | Track | Estimate | Key verified counts |
 | --- | ---: | --- |
-| **Files & assets understood (A)** | **70.31%** | `57,040 / 57,040` UnityFS bundles (`100%`), `14,197 / 14,197` AnimatorControllers (`100%`), `6,029 / 6,029` atlases / `104,433` sprites (`100%`), `264 / 264` master DataList payloads rebuilt & round-tripped in C# (`100%`), `152,110 / 152,676` scene components decoded (`99.63%`), `21,787 / 23,947` scene callbacks matched (`90.98%`), `65,406 / 82,515` named signatures (`79.27%`), `32,659 / 54,874` named fields (`59.52%`), `4,398` auto-accessors, `2,525` stored defaults |
+| **Files & assets understood (A)** | **71.81%** | `57,040 / 57,040` UnityFS bundles (`100%`), `14,197 / 14,197` AnimatorControllers (`100%`), `6,029 / 6,029` atlases / `104,433` sprites (`100%`), `161,963 / 161,963` prefab components decoded (`100%`) & `56,091 / 61,157` prefab callbacks matched (`91.72%`), `31,967 / 32,100` UI AnimationEvent calls matched (`99.59%`), `264 / 264` master DataList payloads rebuilt & round-tripped in C# (`100%`), `152,110 / 152,676` scene components decoded (`99.63%`), `21,787 / 23,947` scene callbacks matched (`90.98%`), `65,365 / 82,515` named signatures (`79.22%`), `35,286 / 54,874` named fields (`64.30%`, `4,102` inferred indices, `0` excluded leaks), `4,398` auto-accessors, `2,525` stored defaults |
 | **Native rebuild readiness (C2)** | **9.87%** | **`0 / 82,515 (0%)` original verified native method bodies** — offline battle, progression, and Item World mechanics are clean-room/empirical models grounded in master data and live observations, not recovered original binary code |
 
 ## Search the offline copy
@@ -106,7 +106,7 @@ See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11
 | `client/`, `LaunchDisgaeaOffline.cmd` | Custom zero-dependency Windows desktop client (Edge `--app` window) with 7 screens, interactive `p3.5` turn-based battle engine (`battle_sim.js`, `battle_effects.js`, `battle_ai.js`, `battle_ui.js`), `progression_ui.js`, `town_ui.js`, `endgame_ui.js`, and Web Audio engine (`audio.js`) |
 | `tests/js/` | Node test suites (`node --test "tests/js/*.test.mjs"`) for `battle_sim`, `battle_effects`/`battle_ai`, `audio_engine`, `progression_ui`, `town_ui`, and `endgame_ui` |
 | `battle_calibration.py`, `test_battle_calibration.py` | Clean-room damage and Tower formula comparison workbench against live battle observations with strict provenance tracking |
-| `asset_index.py`, `recover_*.py`, `battle_programs.py`, `battle_trace.py`, `native_ranges.py`, `recovery_progress.py` | DMM 4.6.4 bundle/atlas/UI/battle-controller indexers, IL2CPP declaration/model/accessor/scene recovery, native binary range audit, and progress tracker |
+| `asset_index.py`, `recover_*.py`, `battle_programs.py`, `battle_trace.py`, `ui_trace.py`, `native_ranges.py`, `recovery_progress.py` | DMM 4.6.4 bundle/atlas/UI/battle-controller indexers, prefab decoding & UI controller tracing, IL2CPP declaration/model/accessor/scene recovery, native binary range audit, and progress tracker |
 | `test_phase5_endgame.py`, `test_phase5_campaigns.py` | Phase 5 Tower, Item World, Dark Gate unlock, Campaign/Episode/Gates API, and town level-up sync tests |
 | `test_phase4_progression.py`, `test_phase4_town.py` | Phase 4 character progression, town RPCs, hospital/assembly/shop/codex, and rollback tests |
 | `test_battle_payload.py` | Battle payload contract, gear summation, weapon stats, reference closure, and warning tests |
@@ -115,7 +115,7 @@ See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11
 | `test_offline_client.py` | Asset bridge, `/client/api/*`, static security, launcher, and end-to-end client workflow tests |
 | `test_offline_server.py` | Phase 1 unit, Monte Carlo, security, and live HTTP integration tests |
 | `test_offline_server_phase2.py` | Phase 2 unit, battle/drop/skip/story/deck/equipment/innocent, review-fix, and live HTTP tests |
-| `test_dmm.py`, `test_recovery.py`, `test_gameplay_recovery.py`, `test_native_ranges.py`, `test_media_recovery.py` | Unit tests for DMM comparison, declaration/scene/model recovery, accessors/defaults, native range parsing, and media/UI indexing |
+| `test_dmm.py`, `test_recovery.py`, `test_gameplay_recovery.py`, `test_native_ranges.py`, `test_media_recovery.py`, `test_prefab_recovery.py`, `test_ui_trace.py` | Unit tests for DMM comparison, declaration/scene/model/prefab recovery, UI controller tracing, accessors/defaults, native range parsing, and media/UI indexing |
 | `inventory.py` | Local bundle sizes and a cross-reference to two public projects |
 | `unity_report.py` | Scene list, manifest validation and bundle dependencies |
 | `compare_fields.py`, `coverage_refs.py` | Pinned reference schemas and translator IDs |

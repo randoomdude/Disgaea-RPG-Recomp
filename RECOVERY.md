@@ -1,6 +1,6 @@
 # DMM 4.6.4 recovery progress
 
-Snapshot from December 28, 2026. Counts refer to the local Windows build. The bundle denominator excludes the base player files and duplicate Android assets. The [previous audit](.local/dmm/reports/progress_and_recomp_audit.md) predates the custom client and this pass. [Measured counts](.local/dmm/recovery/progress.json) are separate from estimates of overall work.
+Snapshot from December 29, 2026 (Decomp Expansion Pass 5). Counts refer to the local Windows build. The bundle denominator excludes the base player files and duplicate Android assets. The [previous audit](.local/dmm/reports/progress_and_recomp_audit.md) predates the custom client and this pass. [Measured counts](.local/dmm/recovery/progress.json) are separate from estimates of overall work.
 
 **0 / 82,515 (0%) original verified native method bodies.** The figures below measure serialized data, declaration matches and independently reconstructed behavior. None establish recovery of original instructions.
 
@@ -17,12 +17,15 @@ Snapshot from December 28, 2026. Counts refer to the local Windows build. The bu
 | Serialized event calls with a matching method name on the direct target class | 21,514 / 23,947 | 89.84% |
 | Additional calls matched only on a base class | 273 / 23,947 | 1.14% |
 | Calls matched on the target or a base class | 21,787 / 23,947 | 90.98% |
-| Assembly-CSharp signatures named directly | 64,695 / 82,515 | 78.40% |
-| Fully named signatures including inference | 65,406 / 82,515 | 79.27% |
-| Assembly-CSharp fields with a named type including inference | 32,659 / 54,874 | 59.52% |
+| Assembly-CSharp signatures named directly | 64,654 / 82,515 | 78.35% |
+| Fully named signatures including inference | 65,365 / 82,515 | 79.22% |
+| Assembly-CSharp fields with a named type including inference | 35,286 / 54,874 | 64.30% |
 | Master DataList payloads rebuilt and round-tripped through C# | 264 / 264 | 100% |
 | Reconstructed automatic accessors relative to Assembly-CSharp method declarations | 4,398 / 82,515 | 5.33% |
 | Catalog AnimatorControllers with serialized programs indexed | 14,197 / 14,197 | 100% |
+| Prefab Assembly-CSharp & UI-Event components decoded with verified layouts | 161,963 / 161,963 | 100% |
+| Prefab persistent UnityEvent calls matched on target or base class | 56,091 / 61,157 | 91.72% |
+| UI AnimatorController AnimationEvent calls matched to bundle scripts | 31,967 / 32,100 | 99.59% |
 | Original verified native method bodies | 0 / 82,515 | 0% |
 
 ### Scene callbacks
@@ -64,7 +67,7 @@ The SQLite tables `windows` and `android` use half-open RVA and virtual-address 
 
 ### Track 1 — Declarations
 
-The [readable export](.local/dmm/recovery/declarations.txt) lists 10,989 types and 73,079 methods after exclusions for selected third-party, protection and payment namespaces. Percentages use full assembly denominators. The [declaration report](.local/dmm/recovery/declarations.json) records 32,659 named fields and 65,406 fully named signatures, including 64,695 direct matches and 711 additional signatures from inference. [Evidence](.local/dmm/recovery/field_evidence.csv) from properties, enums, defaults and serialized layouts yielded 2,111 inferred type indices and 0 ambiguous indices. A tilde marks inference. Unresolved indices remain visible as `Type#` values.
+The [readable export](.local/dmm/recovery/declarations.txt) lists 10,989 types and 73,079 methods after exclusions for selected third-party, protection and payment namespaces. Percentages use full assembly denominators. The [declaration report](.local/dmm/recovery/declarations.json) records 35,286 named fields and 65,365 fully named signatures, including 64,654 direct matches and 711 additional signatures from inference. [Evidence](.local/dmm/recovery/field_evidence.csv) from all-assembly enums and auto-properties, compiler-generated `<>4__this` closure/state-machine references, `<>1__state`, IL2CPP events, defaults, and top-level plus nested serialized layouts yielded 4,102 inferred type indices, 0 ambiguous indices, and 0 excluded-type leaks in `field_evidence.csv` or `declarations.txt`. Removing four previously leaked excluded indices (`32894`, `32896`, `32912`, `32914`) and redacting excluded direct references accounts for the `-41` signature delta relative to the previous snapshot (`65,406 → 65,365`). A tilde marks inference. Unresolved indices remain visible as `Type#` values.
 
 ### Track 2 — State access and defaults
 
@@ -83,6 +86,10 @@ The [2,525 stored defaults](.local/dmm/recovery/gameplay/constants.csv) comprise
 The [catalog-checked summary](.local/dmm/recovery/media_ui_summary.json) covers 27 static bundles, including font, shader, text and animation descriptors. The [atlas index](.local/dmm/recovery/atlases.sqlite3) contains 104,433 sprites and 6,029 texture records across 6,029 atlas bundles. These are sprite geometry and texture metadata. The scan found no separate Unity `SpriteAtlas` objects.
 
 The [UI index](.local/dmm/recovery/ui_programs.sqlite3) covers 3,426 controller bundles, 22,754 clips, 32,119 events, 22,843 states and 32,623 transitions. Its 7,376 controllers plus 6,821 battle controllers account for **14,197 / 14,197 catalog AnimatorControllers**. All three controllers in the static scan overlap this set and count once by bundle and path ID. This excludes base player files and establishes serialized program coverage only. Rendering, curve evaluation and runtime dispatch remain unverified.
+
+**Prefab decoding (`recover_prefabs.py`).** The [prefab database](.local/dmm/recovery/prefabs.sqlite3), [callback crosswalk](.local/dmm/recovery/prefab_callbacks.csv) (`21,895` grouped rows), and [summary](.local/dmm/recovery/prefab_summary.json) decode **161,963 / 161,963 (100%)** target MonoBehaviours across 11,105 `prefabs/` bundles (`148,572` `Assembly-CSharp` components with `fields_zlib` stored, plus `13,391` UI-Event components with `fields_zlib = NULL`; `0` header-only, `0` missing layouts, `0` unverified hashes, `0` errors). All `60,581` `Modules.GameText.Components.GameTextSetter` instances are preserved verbatim without decryption, and `ButtonEx` accounts for `22,609` components / `44,256` persistent click calls. Across `61,157` persistent `UnityEvent` calls, **`56,091` (91.72%)** matched a target or base-class declaration (`52,449` direct + `3,642` inherited), `4,915` had null or unresolved targets, and `151` non-null targets did not match.
+
+**UI controller tracing (`ui_trace.py`).** Without importing `UnityPy`, the [UI callback crosswalk](.local/dmm/recovery/ui_callbacks.csv) and [trace summary](.local/dmm/recovery/ui_trace_summary.json) verify all 3 static controller overlaps and match **`31,967 / 32,100` (99.59%)** non-empty UI `AnimationEvent` calls (`167` distinct methods) to same-bundle scripts (`31,793` direct + `174` inherited-only; `133` global-only C# declarations, `0` unmatched). Deterministic single-pass auditing across all 7,376 UI controllers traced `5,773` default entries and `1,881` trigger paths (`7,004` dispatched calls), classifying `3,031` unsupported attempts across 16 explicit reasons (led by `767` zero-length clips, `721` delayed/blended triggers, `647` relative/offset exits, `342` unconditional `AnyState` transitions, and `325` nonstandard exit times) with `0` errors. Callback name matches establish declaration candidates only, not runtime invocation.
 
 ### Battle control flow
 
@@ -115,7 +122,7 @@ dotnet .local/dmm/recovery/gameplay/Gameplay.dll
 - 11,376 bundles have identified game-script bindings, or 19.94% of all bundles. Many other bundles contain only media or standard components. The join establishes a name and layout match. Executable code lives outside these bundles.
 - [Scene index](.local/dmm/recovery/scenes.sqlite3) covers all 70 scenes. The decoder uses a matching Unity serialization hash from the asset index, script registry and scene object. It also checks the owner and script pointers. Of the other 566 components, 107 have only a verified 32-byte header and 459 still lack layouts. The database stores 174,782 references including event calls. Read a decoded component with `json.loads(zlib.decompress(fields_zlib))`.
 - [Callbacks](.local/dmm/recovery/callbacks.csv) groups serialized events by scene, source, event, target and method with both `direct_declarations` and base-class `inherited_declarations`. Name matches leave overloads, runtime listeners, enabled states and actual invocation unverified.
-- [Readable declarations](.local/dmm/recovery/declarations.txt) list 10,989 types and 73,079 methods. The existing extractor's exclusions for selected third-party, protection and payment namespaces still apply. The percentages use the full assembly denominators, including excluded entries. A tilde marks inferred field and signature types (`32,659` named fields, `2,111` inferred indices, `0` ambiguous). [Evidence](.local/dmm/recovery/field_evidence.csv) comes from backing properties, enums, adjacent default records, unanimous parameter defaults and unambiguous serialized layout types. Ambiguous candidates (`UInt8`, `vector` containers, conflicting indices) stay unresolved. A declaration gives the method's shape, with no executable logic.
+- [Readable declarations](.local/dmm/recovery/declarations.txt) list 10,989 types and 73,079 methods. The existing extractor's exclusions for selected third-party, protection and payment namespaces still apply. The percentages use the full assembly denominators, including excluded entries. A tilde marks inferred field and signature types (`35,286` named fields, `4,102` inferred indices, `0` ambiguous, `0` excluded leaks). [Evidence](.local/dmm/recovery/field_evidence.csv) comes from all-assembly enums and auto-properties, compiler-generated `<>4__this` closure/state-machine references, `<>1__state`, IL2CPP events, adjacent default records, unanimous parameter defaults, and unambiguous top-level plus nested serialized layout types. Ambiguous candidates (`UInt8`, `vector` containers, conflicting indices) stay unresolved. A declaration gives the method's shape, with no executable logic.
 - [C# models](.local/dmm/recovery/csharp/Models.cs) and [enums](.local/dmm/recovery/csharp/Enums.cs) compile into a local [test assembly](.local/dmm/recovery/csharp/Recovery.dll). The 271 classes cover 263 distinct top-level storage layouts and eight nested types. Two tables share one layout. All 622 enum declarations compiled. Storage widths and arrays follow the serialized representation, which can differ from managed field types.
 - The [verification log](.local/dmm/recovery/csharp/verified.json) covers 261 populated lists and three empty lists. Three of the 267 master bundles have no DataList. The new readers and writers reproduced 165,878,580 bytes across 1,444,743 rows, including row counts and padding. This excludes container headers and 13 separate game-text rows. These readers are independently generated code. The game executable and gameplay methods have not been rebuilt.
 - Separately, [battle_calibration.py](battle_calibration.py) and [calibration_observations.json](.local/dmm/reports/calibration_observations.json) provide a clean-room workbench comparing candidate damage and Tower formulas against manually observed live battles with strict provenance separation (`observed`, `db_confirmed`, `jp_wiki_documented`, `inferred`). This workbench leaves `client/battle_sim.js` untouched and receives **zero** native execution or native rebuild credit.
@@ -126,18 +133,18 @@ These estimates are judgment calls for comparing milestones. They do not measure
 
 | Track | Earlier | Previous pass | Current | Basis |
 |---|---:|---:|---:|---|
-| Files and assets understood (A) | 58.47% | 68.29% | 70.31% | Full 14,197/14,197 AnimatorController & 6,029/6,029 atlas indexing, 27 static bundle descriptors, +2,474 named fields and expanded accessors/defaults |
+| Files and assets understood (A) | 58.47% | 70.31% | 71.81% | Full 11,105-bundle prefab decoding (161,963/161,963 components, 56,091/61,157 callbacks), UI controller tracing (31,967/32,100 bundle matches), and +2,627 named fields (4,102 inferred indices, 0 excluded leaks) |
 | Readiness for a native rebuild (C2) | 9.23% | 9.87% | 9.87% | Held unchanged; original native method bodies remain at 0 / 82,515 (0%) |
 
-For reproducibility, let `s = 152110 / 152676`, `f_prev = 30185 / 54874`, and `f = 32659 / 54874`. Only three Track A scores changed. Starting from 68.29%, the calculation is `68.29 + 1.725 + 0.230 + 6.66 × .20 × (f − f_prev) ≈ 70.305053`, rounded to 70.31%. Weights are points out of 100.
+For reproducibility, let `s = 152110 / 152676`, `f_base = 30185 / 54874`, `f_prev = 32659 / 54874`, and `f = 35286 / 54874`. Starting from `68.29%`, the calculation is `68.29 + 5.75 × (0.80 − 0.25) + 2.30 × (0.95 − 0.85) + 6.66 × .20 × (f − f_base) = 68.29 + 3.1625 + 0.230 + 0.123820 ≈ 71.806320`, rounded to `71.81%` (`+1.50%` over the previous `70.305053%`: `+1.4375` on `A4.4d` and `+0.063767` on `A5.5a`). Weights are points out of 100.
 
 | Prior item | Weight | Old fraction | Previous pass | Current fraction and rationale |
 |---|---:|---:|---:|---|
-| A3.3c | 5.50 | .05 | .85 × s | .85 × s (unchanged; 21,787 / 23,947 callbacks resolved by name including base classes, runtime wiring still pending) |
-| A4.4d | 5.75 | .10 | .25 | .55 (+1.725 pts; 14,197 / 14,197 AnimatorControllers and 6,029 / 6,029 atlases / 104,433 sprites indexed; curve evaluation & rendering outstanding) |
+| A3.3c | 5.50 | .05 | .85 × s | .85 × s (unchanged; 21,787 / 23,947 scene callbacks resolved by name including base classes, runtime wiring still pending) |
+| A4.4d | 5.75 | .10 | .55 | .80 (+1.4375 pts; 14,197 / 14,197 AnimatorControllers indexed, 7,376 UI controllers traced, 6,029 / 6,029 atlases, and 161,963 / 161,963 prefab components decoded; `resources.assets`, curve/blend evaluation & rendering remain outstanding) |
 | A4.4e | 4.60 | .28 | .70 | .70 (unchanged; custom client audio pipeline, video/exhaustive verification outstanding) |
-| A4.4f | 2.30 | .02 | .85 | .95 (+0.230 pts; all 27 static bundles decoded alongside full object tables; 13 opaque game-text values left untouched) |
-| A5.5a | 6.66 | .70 | .70 + .20 × f_prev | .70 + .20 × f (+0.060 pts from named fields alone, with 32,659 named fields, 65,406 named signatures, 4,398 accessors and 2,525 defaults) |
+| A4.4f | 2.30 | .02 | .95 | .95 (unchanged; all 27 static bundles decoded alongside full object tables; 13 opaque game-text values left untouched) |
+| A5.5a | 6.66 | .70 | .70 + .20 × f_prev | .70 + .20 × f (+0.063767 pts from named fields alone: 35,286 named fields, 65,365 named signatures, 4,102 inferred indices, 0 excluded leaks, 4,398 accessors and 2,525 defaults) |
 | C2.1 | 5.00 | .90 | .90 + .05 × f_prev | Held at previous pass (9.87% C2 total unchanged; declarations & metadata are not native bodies) |
 | C2.3 | 5.00 | .85 | .95 | .95 (unchanged; compiled master data round trip, runtime constants & text incomplete) |
 
@@ -155,11 +162,13 @@ $py = '.\.local\venv\Scripts\python.exe'
 & $py recover_scenes.py
 & $py recover_gameplay.py
 & $py recover_media_and_ui.py --workers 5
+& $py recover_prefabs.py --workers 5
 & $py battle_programs.py --workers 5
 & $py battle_trace.py --audit
+& $py ui_trace.py --audit
 & $py recovery_progress.py
 & $py battle_calibration.py --report
-& $py -m unittest test_recovery test_dmm test_gameplay_recovery test_native_ranges test_media_recovery test_battle_calibration
+& $py -m unittest test_recovery test_dmm test_gameplay_recovery test_native_ranges test_media_recovery test_ui_trace test_prefab_recovery test_battle_calibration
 ~~~
 
 Generated data stays in the ignored `.local/dmm/recovery/` folder. Run `recover_models.py` to rebuild and verify the C# assembly. It stages raw payloads in a temporary directory, checks the baseline hashes, compiles locally, runs the checks and removes temporary payloads. The published assembly alone lacks those inputs. The progress script refreshes the measured counts and callbacks for this build. Reassess the weighted estimates manually when the scope changes.

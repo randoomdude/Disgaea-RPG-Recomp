@@ -12,7 +12,7 @@ from unittest.mock import patch
 from UnityPy.helpers.TypeTreeNode import TypeTreeNode
 
 from asset_index import layout
-from metadata_extract import Metadata
+from metadata_extract import EXCLUDED, Metadata
 from recover_declarations import export, field_evidence, unique_types
 from recover_models import describe, identifier, payload
 from recover_scenes import connections
@@ -43,9 +43,162 @@ class DeclarationTests(unittest.TestCase):
     def layout_evidence(self, kind, *children, name='inherited', **attributes):
         nodes = [dict(m_Level=1, m_Type=kind, m_Name=name, **attributes)]
         nodes.extend(dict(m_Level=2, m_Type=c, m_Name='inherited') for c in children)
+        return self.tree_evidence(nodes)
+
+    def tree_evidence(self, nodes):
         self.db.execute('DELETE FROM layouts')
         self.db.execute('INSERT INTO layouts VALUES(1,?)', (json.dumps(nodes),))
         return field_evidence(self.meta, self.db)
+
+    def test_non_game_enum_and_property(self):
+        self.meta.game = [5]
+        for i in (6, 7):
+            self.meta.image[i] = 'Core.dll'
+        evidence = field_evidence(self.meta, self.db)
+        self.assertEqual(evidence[100], {'System.Int32': {'enum'}})
+        self.assertEqual(evidence[107], {'EInt32': {'enum'}})
+        self.assertEqual(evidence[999], {'System.Int32': {'auto-property'}})
+        self.meta.params[1] = (*self.meta.params[1][:2], 101)
+        self.assertNotIn(999, unique_types(field_evidence(self.meta, self.db)))
+
+    def compiler_field(self, name, enclosing):
+        t = list(self.meta.types[5])
+        t[3] = enclosing
+        self.meta.types[5] = tuple(t)
+        original = self.meta.string
+        field = self.meta.fields[0][0]
+        with patch.object(self.meta, 'string', side_effect=lambda i: name if i == field else original(i)):
+            return field_evidence(self.meta, self.db)
+
+    def test_closure_requires_exact_enclosing_byval(self):
+        self.meta.byval[900] = 6
+        self.assertEqual(self.compiler_field('<>4__this', 900)[901], {'Child': {'closure this'}})
+        # Same name and owner, but a different byval index.
+        self.assertNotIn(901, self.compiler_field('<>4__this', 106))
+        self.assertNotIn(901, self.compiler_field('<>4__this', -1))
+        self.meta.names[6] = 'GameGuard.Hidden'
+        self.assertNotIn(901, self.compiler_field('<>4__this', 900))
+
+    def test_state_machine_requires_int32_group(self):
+        self.assertEqual(self.compiler_field('<>1__state', -1)[901],
+                         {'System.Int32': {'state machine state'}})
+        self.meta.byval[900] = 1
+        self.assertNotIn(901, self.compiler_field('<>1__state', -1))
+
+    def event_votes(self, event_type=902, remove_type=100):
+        t = list(self.meta.types[6])
+        t[10], t[17], t[19] = 1, 0, 1
+        self.meta.types[6] = tuple(t)
+        field, _, token = self.meta.fields[1]
+        self.meta.fields[1] = field, 901, token
+        # Two local accessors. The add method has a decoy first parameter.
+        add = list(self.meta.methods[0])
+        add[4], add[10] = 0, 2
+        self.meta.methods[0] = tuple(add)
+        self.meta.params.append((*self.meta.params[1][:2], remove_type))
+        remove = list(self.meta.methods[1])
+        remove[4] = len(self.meta.params) - 1
+        self.meta.methods[1] = tuple(remove)
+        events = [(field, 101, -1, -1, -1, 0), (field, event_type, 0, 1, -1, 0)]
+        records = self.meta.records
+
+        def read(section, fmt):
+            if section == 3:
+                self.assertEqual(fmt, '<iiiiii')
+                return events
+            return records(section, fmt)
+
+        with patch.object(self.meta, 'records', side_effect=read):
+            return field_evidence(self.meta, self.db)
+
+    def test_event_backing_and_unresolved_accessor(self):
+        evidence = self.event_votes()
+        self.assertEqual(evidence[901], {'System.Int32': {'event backing'}})
+        self.assertEqual(evidence[902], {'System.Int32': {'event accessor'}})
+        evidence = self.event_votes(event_type=100, remove_type=950)
+        self.assertEqual(evidence[901], {'System.Int32': {'event backing'}})
+        self.assertNotIn('event accessor', evidence[100]['System.Int32'])
+
+    def test_events_reject_disagreement_and_wrong_byval(self):
+        for evidence in (self.event_votes(remove_type=101), self.event_votes(event_type=101)):
+            self.assertNotIn(901, evidence)
+            self.assertNotIn(902, evidence)
+        self.meta.byval[900] = 1
+        evidence = self.event_votes()
+        self.assertNotIn(901, evidence)
+        self.assertNotIn(902, evidence)
+
+    def test_event_excluded_type_vetoes_valid_accessor_parameter(self):
+        self.meta.names[1] = 'AppGuard.Hidden'
+        for kwargs in (dict(event_type=101, remove_type=100), dict(event_type=902, remove_type=101)):
+            with self.subTest(**kwargs):
+                evidence = self.event_votes(**kwargs)
+                self.assertNotIn(901, evidence)
+                self.assertNotIn(902, evidence)
+
+    def test_nested_layout_rejects_shadowed_fields_and_array_metadata(self):
+        original = self.meta.string
+        base, child = (f[0] for f in self.meta.fields[:2])
+        with patch.object(self.meta, 'string', side_effect=lambda i: 'inherited' if i == child else original(i)):
+            self.assertNotIn(901, self.layout_evidence('Child', 'int', name='outer'))
+        for name in ('Array', 'size', 'data'):
+            nodes = [dict(m_Level=1, m_Type='Child', m_Name='outer'),
+                     dict(m_Level=2, m_Type='int', m_Name=name)]
+            with patch.object(self.meta, 'string', side_effect=lambda i: name if i == base else original(i)):
+                self.assertNotIn(901, self.tree_evidence(nodes))
+
+    def test_nested_layout_in_array_with_unmatched_root_and_siblings(self):
+        self.db.execute('DELETE FROM scripts')
+        nodes = [dict(m_Level=level, m_Type=kind, m_Name=name) for level, kind, name in [
+            (0, 'Root', 'Base'), (1, 'vector', 'list'), (2, 'Array', 'Array'),
+            (3, 'int', 'size'), (3, 'Child', 'data'), (4, 'int', 'inherited'),
+            (3, 'Unknown', 'other'), (4, 'float', 'inherited')]]
+        self.assertEqual(self.tree_evidence(nodes)[901], {'System.Int32': {'nested layout'}})
+        self.meta.types.append(self.meta.types[6][:16] + (0, 0, 0) + self.meta.types[6][19:])
+        self.meta.names.append('Other.Child')
+        self.meta.image[len(self.meta.types)-1] = 'Core.dll'
+        self.assertNotIn(901, self.tree_evidence(nodes))
+
+    def test_nested_layout_shares_serialization_guards(self):
+        for kind in ('UInt8', 'Array', 'vector', 'Base', 'PPtr<$Base>'):
+            with self.subTest(kind=kind):
+                self.assertNotIn(901, self.layout_evidence('Child', kind, name='outer'))
+        self.meta.byval[900] = 5
+        for kind in ('Base', 'PPtr<$Base>'):
+            self.assertEqual(self.layout_evidence('Child', kind, name='outer')[901],
+                             {'Base': {'nested layout'}})
+        nodes = [dict(m_Level=1, m_Type='Child', m_Name='outer'),
+                 dict(m_Level=2, m_Type='Base', m_Name='inherited'),
+                 dict(m_Level=3, m_Type='Array', m_Name='Array')]
+        self.assertNotIn(901, self.tree_evidence(nodes))
+        self.meta.byval[900] = 7
+        self.assertNotIn(901, self.layout_evidence('Child', 'int', name='outer'))
+
+    def test_byval_conflict_and_excluded_byval_veto(self):
+        self.meta.byval[901] = 1
+        evidence = self.layout_evidence('int')
+        self.assertEqual(evidence[901]['System.Byte'], {'byval'})
+        self.assertNotIn(901, unique_types(evidence))
+        self.meta.names[1] = 'AppGuard.Hidden'
+        self.assertNotIn(901, self.layout_evidence('int'))
+
+    def test_excluded_types_never_reach_evidence_or_declarations(self):
+        self.meta.names[0] = 'App.Fuji.Dmm.Hidden'
+        with patch.object(self.meta, 'records', side_effect=lambda s, _: [(0, 900, 0)] if s == 7 else []):
+            evidence = self.layout_evidence('PPtr<$Int32>')
+        for index in (100, 901, 999):
+            self.assertNotIn(index, evidence)
+        evidence[999] = {'System.Byte': {'test'}, self.meta.names[0]: {'test'}}
+        with tempfile.TemporaryDirectory() as directory, patch('recover_declarations.DEST', Path(directory)):
+            export(self.meta, evidence)
+            for filename in ('field_evidence.csv', 'declarations.txt'):
+                self.assertNotRegex((Path(directory) / filename).read_text(encoding='utf-8-sig'), EXCLUDED)
+            declarations = (Path(directory) / 'declarations.txt').read_text()
+            self.assertIn('Type#100 get_Value();', declarations)
+            self.assertIn('Type#999 <Value>k__BackingField;', declarations)
+        evidence = self.event_votes()
+        self.assertNotIn(901, evidence)
+        self.assertNotIn(902, evidence)
 
     def test_serialized_primitives_and_structs(self):
         for kind, expected in [('int', 'System.Int32'), ('unsigned int', 'System.UInt32'),
@@ -172,6 +325,99 @@ class ProgressTests(unittest.TestCase):
                     (base / 'declarations.json').write_text(json.dumps({**decl, key: 'stale'}))
                     with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'metadata mismatch'):
                         collect()
+
+    def test_stale_ui_trace_and_prefab_summaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / 'csharp').mkdir()
+            (base / 'csharp/Recovery.dll').write_bytes(b'model')
+            (base / 'csharp/verified.json').write_text(json.dumps(
+                dict(metadata='metadata', dll_sha256=sha(b'model'),
+                     checked=264, classes=1, enums=1, rows=1444743, bytes=1)))
+            (base / 'code.json').write_text(json.dumps(
+                dict(version='4.6.4', dmm_metadata_sha256='metadata', dmm_catalog='catalog',
+                     methods=2, fields=1, dmm_behaviours=0, scenes=0)))
+            (base / 'declarations.txt').write_bytes(b'declarations')
+            (base / 'declarations.json').write_text(json.dumps(
+                dict(metadata='metadata', catalog='catalog', methods=2, fields=1,
+                     declarations_sha256=sha(b'declarations'))))
+            assets_db = sqlite3.connect(base / 'assets.sqlite3')
+            try:
+                assets_db.executescript("""
+                    CREATE TABLE source(catalog); INSERT INTO source VALUES('catalog');
+                    CREATE TABLE bundles(bundle, objects);
+                    CREATE TABLE textures(id);
+                    CREATE TABLE layouts(id);
+                    CREATE TABLE behaviours(bundle, file_id, script_id, hash, n);
+                    CREATE TABLE scripts(bundle, id, assembly, class, hash);
+                    CREATE VIEW bindings AS SELECT b.*, s.assembly, s.class, 1 AS same_layout
+                        FROM behaviours b LEFT JOIN scripts s ON 0;
+                """)
+                assets_db.executemany('INSERT INTO bundles VALUES(?, 0)', ((f'b{i}',) for i in range(57040)))
+                assets_db.commit()
+            finally:
+                assets_db.close()
+            scenes_db = sqlite3.connect(base / 'scenes.sqlite3')
+            try:
+                scenes_db.executescript("""
+                    CREATE TABLE scenes(scene, path);
+                    CREATE TABLE components(scene, id, assembly, class, status);
+                    CREATE TABLE links(id);
+                    CREATE TABLE events(scene, source, field, file_id, target_class, method);
+                """)
+                scenes_db.commit()
+            finally:
+                scenes_db.close()
+            ui_ok = dict(catalog='catalog', metadata='metadata', errors=[], ui_bundles=1, ui_controllers=1,
+                         static_overlap_controllers=0, total_events=0, non_empty_events=0,
+                         distinct_methods=0, bundle_direct_matched_calls=0, bundle_inherited_only_calls=0,
+                         bundle_matched_calls=0, global_csharp_matched_calls=0, unmatched_calls=0,
+                         traced_default_entries=0, traced_trigger_paths=0, dispatched_calls=0,
+                         unsupported_reasons={'zero-length clip': 2})
+            prefab_ok = dict(catalog='catalog', metadata='metadata', errors=[], bundles=1,
+                             target_components=1, decoded=1, header_only=0, missing_layout=0,
+                             unverified_hash=0, game_components=1, game_decoded=1, ui_event_components=0,
+                             event_calls=0, direct_calls=0, inherited_calls=0, resolved_calls=0,
+                             null_target_calls=0, unmatched_non_null_calls=0)
+            with patch('recovery_progress.DEST', base), patch('recovery_progress.OUT', base), \
+                    patch('recovery_progress.callback_map',
+                          return_value=dict(direct_calls=0, inherited_calls=0, resolved_calls=0,
+                                            null_target_calls=0)):
+                (base / 'ui_trace_summary.json').write_text(json.dumps(ui_ok))
+                (base / 'prefab_summary.json').write_text(json.dumps(prefab_ok))
+                result = collect()
+                self.assertIs(type(result['prefabs']), int)
+                self.assertEqual(result['prefabs'], 0)
+                self.assertIsInstance(result['prefab_recovery'], dict)
+                self.assertEqual(result['prefab_recovery']['bundles'], 1)
+                self.assertEqual(result['ui_traces']['unsupported_attempts'], 2)
+
+                for name, good, regex in (
+                    ('ui_trace_summary.json', ui_ok, 'UI trace catalog/metadata mismatch or errors'),
+                    ('prefab_summary.json', prefab_ok, 'Prefab recovery catalog/metadata mismatch or errors'),
+                ):
+                    bad_cases = [
+                        {**good, 'catalog': 'stale'},
+                        {**good, 'metadata': 'stale'},
+                        {**good, 'errors': ['boom']},
+                        {**good, 'errors': 0},
+                        {**good, 'errors': None},
+                        {k: v for k, v in good.items() if k != 'errors'},
+                    ]
+                    if name == 'ui_trace_summary.json':
+                        bad_cases.extend([
+                            {k: v for k, v in good.items() if k != 'unsupported_reasons'},
+                            {**good, 'unsupported_reasons': []},
+                            {**good, 'unsupported_reasons': {'x': True}},
+                            {**good, 'unsupported_reasons': {'x': -1}},
+                            {**good, 'unsupported_reasons': {'x': '1'}},
+                        ])
+                    for idx, payload_bad in enumerate(bad_cases):
+                        (base / 'ui_trace_summary.json').write_text(json.dumps(ui_ok))
+                        (base / 'prefab_summary.json').write_text(json.dumps(prefab_ok))
+                        (base / name).write_text(json.dumps(payload_bad))
+                        with self.subTest(file=name, case=idx), self.assertRaisesRegex(ValueError, regex):
+                            collect()
 
     def test_default_totals(self):
         self.assertEqual(default_counts(dict(numeric_defaults=3))['all_defaults'], 3)
