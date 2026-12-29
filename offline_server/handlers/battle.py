@@ -1,6 +1,7 @@
 """Battle session and skip endpoints."""
 from .. import battle_engine as engine
 from ..battle_engine import _require
+from ..rpc import ApiError
 
 
 def info(ctx, params):
@@ -59,8 +60,13 @@ def parties(ctx, params):
 
 
 def reset(ctx, params):
+    sid = params.get("battle_session_id")
+    if "battle_session_id" in params and (type(sid) is not int or sid <= 0):
+        raise ValueError("Invalid battle session ID")
     with ctx.save.tx() as (conn, _):
         active = ctx.save.get_active_battle_session(conn)
+        if active and sid is not None and active["id"] != sid:
+            raise ApiError(409, 409, "Battle session mismatch")
         if active:
             ctx.save.end_battle_session(conn, active["id"], "abandoned")
         return dict(reset=bool(active), session_id=active["id"] if active else 0)

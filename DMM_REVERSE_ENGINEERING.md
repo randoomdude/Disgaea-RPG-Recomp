@@ -1,5 +1,8 @@
 # Disgaea RPG JP 4.6.4 — Windows DMM Reverse-Engineering & Offline Architecture
 
+See [the current recovery report](RECOVERY.md) for the full bundle index, scene decoding,
+field type inference and compiled C# storage models. The initial survey below predates that work.
+
 > Read-only static inspection contrasting the official Windows DMM 4.6.4 build against the archived Android 4.6.4 snapshot. No game binaries were disassembled or patched, no account/session/cookie files were touched, and GameGuard/AppGuard/DMM DRM/payment/crypto internals were explicitly excluded.
 
 ## 1. Executive Summary & Architectural Verdict

@@ -1,0 +1,77 @@
+using System.Text;
+
+namespace Recovered;
+
+internal sealed class Input : BinaryReader
+{
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    public Input(byte[] data) : base(new MemoryStream(data, false)) {}
+
+    private int Count(int minSize)
+    {
+        int n = ReadInt32();
+        if (n < 0 || n > (BaseStream.Length - BaseStream.Position) / minSize)
+            throw new InvalidDataException("Invalid count");
+        return n;
+    }
+
+    private void Align() => BaseStream.Position = (BaseStream.Position + 3) & ~3L;
+    public byte ReadAlignedByte() { byte v = ReadByte(); Align(); return v; }
+    public string ReadText()
+    {
+        string value = Utf8.GetString(ReadBytes(Count(1)));
+        Align();
+        return value;
+    }
+
+    public T[] Many<T>(Func<T> read)
+    {
+        var values = new T[Count(4)];
+        for (int i = 0; i < values.Length; i++) values[i] = read();
+        return values;
+    }
+}
+
+internal sealed class Output : BinaryWriter
+{
+    public Output() : base(new MemoryStream()) {}
+    public byte[] Bytes() => ((MemoryStream)BaseStream).ToArray();
+    private void Align() { while ((BaseStream.Position & 3) != 0) Write((byte)0); }
+    public void WriteAlignedByte(byte value) { Write(value); Align(); }
+    public void WriteInt32(int value) => Write(value);
+    public void WriteUInt32(uint value) => Write(value);
+    public void WriteInt64(long value) => Write(value);
+    public void WriteUInt64(ulong value) => Write(value);
+    public void WriteSingle(float value) => Write(value);
+    public void WriteText(string value)
+    {
+        byte[] data = Encoding.UTF8.GetBytes(value);
+        Write(data.Length);
+        Write(data);
+        Align();
+    }
+
+    public void Many<T>(T[] values, Action<T> write)
+    {
+        Write(values.Length);
+        foreach (var item in values) write(item);
+    }
+}
+
+internal static class RoundTrip
+{
+    private static void Check(int index, int expected, Func<Input, Output, int> convert)
+    {
+        byte[] raw = File.ReadAllBytes($"{index}.bin");
+        using var r = new Input(raw);
+        using var w = new Output();
+        if (convert(r, w) != expected || r.BaseStream.Position != raw.Length ||
+            !raw.AsSpan().SequenceEqual(w.Bytes()))
+            throw new InvalidDataException($"Failed round trip on table {index}");
+    }
+
+    public static void Main()
+    {
+        // CASES
+    }
+}

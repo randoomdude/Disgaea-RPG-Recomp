@@ -1,0 +1,48 @@
+using System.Reflection;
+
+internal static class Check
+{
+    static object Sample(Type t)
+    {
+        if (t == typeof(object)) return new object();
+        if (t == typeof(string)) return "sample";
+        if (t == typeof(bool)) return true;
+        return Convert.ChangeType(37, t);
+    }
+
+    static void Main(string[] args)
+    {
+        int properties = 0, methods = 0;
+        foreach (var raw in typeof(Check).Assembly.GetTypes())
+        {
+            if (raw.Namespace != "Recovered.Gameplay") continue;
+            Type t = raw.IsGenericTypeDefinition
+                ? raw.MakeGenericType(raw.GetGenericArguments().Select(_ => typeof(object)).ToArray())
+                : raw;
+            foreach (var p in t.GetProperties())
+            {
+                var a = Activator.CreateInstance(t);
+                var b = Activator.CreateInstance(t);
+                var f = t.GetField("slot_" + p.Name);
+                object initial = f.GetValue(a), sample = Sample(p.PropertyType);
+                f.SetValue(a, sample);
+                if (!Equals(p.GetValue(a), sample) || !Equals(p.GetValue(b), initial))
+                    throw new Exception($"Invalid getter {t}.{p.Name}");
+                methods++;
+                if (p.CanWrite)
+                {
+                    p.SetValue(b, sample);
+                    if (!Equals(f.GetValue(b), sample)) throw new Exception($"Invalid setter {t}.{p.Name}");
+                    p.SetValue(b, initial);
+                    if (!Equals(f.GetValue(b), initial) || !Equals(p.GetValue(a), sample))
+                        throw new Exception($"Failed reset {t}.{p.Name}");
+                    methods++;
+                }
+                properties++;
+            }
+        }
+        Console.WriteLine($"Checked {methods} methods on {properties} properties.");
+        if (args.Length != 0 && (int.Parse(args[0]) != methods || int.Parse(args[1]) != properties))
+            throw new Exception("Method or property count mismatch");
+    }
+}

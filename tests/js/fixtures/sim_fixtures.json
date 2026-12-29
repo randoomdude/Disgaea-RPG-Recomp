@@ -1,0 +1,43 @@
+{
+  "rules_version": "p3.5",
+  "session": { "battle_session_id": 12, "m_stage_id": 100101, "seed": 2654435769 },
+  "stage": { "id": 100101, "bgm": "stage_audio", "boss_bgm": "boss_audio", "clear_num": 3 },
+  "party": [
+    {
+      "uid": "p1", "t_character_id": 7, "character_type": 1, "gender": 1,
+      "hp": 800, "atk": 100, "def": 80, "inte": 70, "res": 60, "spd": 60,
+      "weapon_type": 1, "wm_lv": 0, "attr": [25,0,0,-25], "resist": [0,0,0,0],
+      "commands": [{"id":3300091,"lv":35},{"id":2,"lv":1}], "evilities": []
+    },
+    {
+      "uid": "p2", "t_character_id": 8, "character_type": 2, "gender": 2,
+      "hp": 500, "atk": 120, "def": 60, "inte": 100, "res": 50, "spd": 60,
+      "weapon_type": 8, "wm_lv": 0, "attr": [0,0,0,0], "resist": [0,0,0,0],
+      "commands": [], "evilities": []
+    }
+  ],
+  "waves": [{"wave":1,"enemies":[{"slot":1,"uid":"e1-1","m_enemy_id":101}]}],
+  "enemies": {
+    "101": {
+      "hp": 700, "atk": 100, "def": 100, "inte": 85, "res": 50, "spd": 60,
+      "enemy_type": 1, "weapon_type": 0, "timeline_position": -1,
+      "attr": [-200,100,0,0], "resist": [0,0,0,0], "commands": [], "evilities": []
+    }
+  },
+  "commands": {
+    "3300091": {
+      "category": 3, "attr": 0, "rel": 2, "sp": [25,20,19,18], "types": [1],
+      "v_min": [60], "v_max": {"30":[90],"40":[91],"50":[92]},
+      "variance": [33,33,33], "sub_min": [0], "sub_max": [0], "targets": [2],
+      "trigger": {"types":[0],"params":[0],"targets":[0]}, "continuous": []
+    },
+    "2": {"rel":5,"sp":[10,10,10,10],"types":[2],"v_min":[100],"targets":[3]}
+  },
+  "crit": {"0":[4,125],"1":[10,140],"8":[4,180]},
+  "missions": [
+    {"id":1001011,"sort":1,"condition_type":1,"condition_num":2},
+    {"id":1001012,"sort":2,"condition_type":1,"condition_num":1},
+    {"id":1001013,"sort":3,"condition_type":1,"condition_num":0}
+  ],
+  "evilities": {}
+}

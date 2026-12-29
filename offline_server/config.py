@@ -45,6 +45,19 @@ class BattleConfig:
     exp_multiplier: float = 1.0
     hl_per_exp: int = 10
     drop_multiplier: float = 1.0
+    interactive: bool = True
+
+
+@dataclass
+class AudioConfig:
+    enabled: bool = True
+    ffmpeg_path: str = ""
+    decoder: str = "ffmpeg"
+    format: str = "ogg"
+    bgm_bitrate_kbps: int = 160
+    sfx_bitrate_kbps: int = 96
+    cache_max_mb: int = 2048
+    streaming_assets: str = ""
 
 
 @dataclass
@@ -103,6 +116,7 @@ class ServerConfig:
     story: dict = field(default_factory=lambda: {"unlock_all": False})
     ads: dict = field(default_factory=lambda: {"grant_rewards_directly": False})
     battle: BattleConfig = field(default_factory=BattleConfig)
+    audio: AudioConfig = field(default_factory=AudioConfig)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -114,6 +128,17 @@ class ServerConfig:
     def apply_patch(self, patch: dict) -> "ServerConfig":
         data = self.to_dict()
         _merge(data, patch)
+        audio = data["audio"]
+        if audio["format"] not in ("ogg", "wav"):
+            raise ValueError("audio.format")
+        if audio["decoder"] != "ffmpeg":
+            raise ValueError("audio.decoder")
+        streaming = audio["streaming_assets"]
+        if "\x00" in streaming or (streaming and not Path(streaming).is_absolute()):
+            raise ValueError("audio.streaming_assets")
+        for key in ("bgm_bitrate_kbps", "sfx_bitrate_kbps"):
+            if not 16 <= audio[key] <= 512:
+                raise ValueError("audio." + key)
         battle = data["battle"]
         if battle["mode"] not in ("trust_client", "authentic"):
             raise ValueError("battle.mode")
@@ -131,7 +156,7 @@ class ServerConfig:
         return ServerConfig(PlayerConfig(**data["player"]), TutorialConfig(**data["tutorial"]),
                             GachaConfig(**g), HttpConfig(**data["server"]),
                             VersionConfig(**data["versions"]), data["story"], data["ads"],
-                            BattleConfig(**battle))
+                            BattleConfig(**battle), AudioConfig(**audio))
 
 
 def load_config(path: Path | None = None) -> ServerConfig:
