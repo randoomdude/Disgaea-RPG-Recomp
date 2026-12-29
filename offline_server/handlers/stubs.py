@@ -13,7 +13,7 @@ EMPTY: dict[str, object] = {
     "battle/help_list": {"helps": []}, "friend/index": {"friends": []}, "friend/search": {"users": []},
     "arena/ranking": {"ranking": []}, "arena/home": {}, "arena/current": {},
     "event/ranking": {"ranking": []}, "character_fame/ranking": {"ranking": []},
-    "other_home/index": {}, "shop/index": {}, "player/update_device_token": {},
+    "other_home/index": {}, "player/update_device_token": {},
 }
 
 CLOSED = (

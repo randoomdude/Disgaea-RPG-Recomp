@@ -5,8 +5,9 @@ import json
 from threading import Lock
 from weakref import WeakKeyDictionary
 
+from .progression import STATS as _STATS, innocent_stat_bonuses, retrofit_element_resists
+
 RULES_VERSION = "p3.5"
-_STATS = ("hp", "atk", "def", "inte", "res", "spd")
 _CLEAN_DEL_FLGS = (0, [], None, "")
 
 _MASTER_CACHE: WeakKeyDictionary = WeakKeyDictionary()
@@ -411,6 +412,18 @@ def _resolve_party_raw(
         if cid and eq.get("del_flg") in _CLEAN_DEL_FLGS:
             equips_by_char.setdefault(int(cid), []).append(eq)
 
+    sockets: dict[int, list[dict]] = {}
+    try:
+        innocents = save.get_innocents(conn)
+    except (ValueError, RecursionError):
+        # SaveStore normally decodes JSON eagerly. Isolate malformed saved effects
+        # so the other sockets still contribute to this read-only preview.
+        innocents = [dict(r) for r in conn.execute(
+            "SELECT place, place_id, m_innocent_id, effect_values FROM t_innocent")]
+    for innocent in innocents:
+        if innocent["place"]:
+            sockets.setdefault(innocent["place_id"], []).append(innocent)
+
     cmd_lvs: dict[tuple[int, int], int] = {}
     for row in save.get_character_commands(conn):
         key = (int(row["t_character_id"]), int(row["m_command_id"]))
@@ -436,13 +449,15 @@ def _resolve_party_raw(
 
         char_weapons = weapons_by_char.get(tcid, [])
         char_equips = equips_by_char.get(tcid, [])
-        weapon_stats = {stat: sum(int(gear[stat]) for gear in char_weapons) for stat in _STATS}
-        stats = {}
-        for stat in _STATS:
-            total = int(char[stat]) + weapon_stats[stat]
-            for gear in char_equips:
-                total += int(gear[stat])
-            stats[stat] = total
+        weapon_stats = dict.fromkeys(_STATS, 0)
+        stats = {stat: int(char[stat]) for stat in _STATS}
+        for gear in char_weapons + char_equips:
+            bonuses = innocent_stat_bonuses(master, gear, sockets.get(gear["id"], ()))
+            for stat in _STATS:
+                value = int(gear[stat]) + bonuses[stat]
+                stats[stat] += value
+                if "m_weapon_id" in gear:
+                    weapon_stats[stat] += value
 
         weapon_type = 0
         if char_weapons:
@@ -494,10 +509,9 @@ def _resolve_party_raw(
                 "weapon_type": weapon_type,
                 "wm_lv": wm_lv,
                 "attr": [
-                    int(mchar["attr_fire"]),
-                    int(mchar["attr_water"]),
-                    int(mchar["attr_wind"]),
-                    int(mchar["attr_star"]),
+                    int(mchar["attr_" + element]) + bonus
+                    for element, bonus in zip(("fire", "water", "wind", "star"),
+                                              retrofit_element_resists(master, char))
                 ],
                 "resist": [
                     int(mchar["resist_poison"]),

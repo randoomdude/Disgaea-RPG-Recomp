@@ -7,7 +7,9 @@ from weakref import WeakKeyDictionary
 from . import __version__
 from .assets import AssetBridge
 from .battle_payload import build_battle_payload
+from .progression import level_cap_for_character
 from .rpc import AppContext
+from .save import _many
 
 _CACHE = WeakKeyDictionary()
 _LOCK = Lock()
@@ -119,11 +121,215 @@ def _stage_page(ctx, stories, combat, q, page):
     return {"total": len(rows), "stories" if stories else "stages": results}
 
 
+_EXTRA = WeakKeyDictionary()
+_COLLECTIONS = {"characters": "character", "weapons": "weapon", "equipments": "equipment"}
+_RETROFIT_LABELS = {
+    1: "Command", 2: "Sub-evility", 3: "All stats except SPD", 4: "Character skill SP",
+    5: "HP", 6: "ATK", 7: "DEF", 8: "INT", 9: "RES", 10: "Fire resistance",
+    11: "Water resistance", 12: "Wind resistance", 13: "Star resistance", 14: "Durability",
+}
+
+
+def _master_rows(master, sql, *, group=None):
+    """Only cache master rows. Player annotations are built afresh on every request."""
+    with _LOCK:
+        cache = _EXTRA.setdefault(master, {})
+        if sql not in cache:
+            rows = master._query(sql)
+            if group:
+                groups = {}
+                for row in rows:
+                    groups.setdefault(row[group], []).append(row)
+                cache[sql] = groups
+            else:
+                cache[sql] = {row["id"]: row for row in rows}
+        return cache[sql]
+
+
+def _integer(value, minimum=1, maximum=2**63 - 1):
+    if isinstance(value, list) and len(value) == 1:
+        value = value[0]
+    if not isinstance(value, str) or not re.fullmatch("[0-9]{1,19}", value):
+        raise ValueError
+    n = int(value)
+    if not minimum <= n <= maximum:
+        raise ValueError
+    return n
+
+
+def _character_stories(master):
+    return _master_rows(master, "SELECT id,m_character_id,lv,number,title,present_type,present_id,"
+                                "present_rarity,present_num,del_flg FROM m_characterstory "
+                                "WHERE del_flg=0 ORDER BY id")
+
+
+def _story_info(row):
+    return dict(m_character_story_id=row["id"], m_character_id=row["m_character_id"],
+                number=row["number"], title=row["title"],
+                reward=_pick(row, "present_type present_id present_rarity present_num"))
+
+
+def _character_story(master, sid):
+    row = _character_stories(master).get(sid)
+    if not row:
+        return _json(404, {"error": "Unknown character story"})
+    mid = row["m_character_id"]
+    speaker = dict(name=master.characters.get(mid, {}).get("name", ""), img_base=mid, disabled=False)
+    rows = _master_rows(master, "SELECT m_character_story_id,no,bg_id,window_type,talk_text,bgm "
+                        "FROM m_characterstorytalk ORDER BY m_character_story_id,no,id",
+                        group="m_character_story_id")
+    talks = [dict(_pick(t, "no bg_id window_type talk_text bgm"), talk_chara_no=1, se="",
+                  voice_character_id=0, voice_name="", chara1=speaker, chara2=None, chara3=None)
+             for t in rows.get(sid, ())]
+    return _json(200, dict(_story_info(row), talks=talks))
+
+
+def _character_story_page(ctx, conn, q, page, character_id):
+    collections = {c["m_character_id"]: c for c in _many(conn, "t_character_collection")}
+    owned = {r[0] for r in conn.execute("SELECT DISTINCT m_character_id FROM t_character WHERE del_flg=0")}
+    stories = []
+    for row in _character_stories(ctx.master).values():
+        mid = row["m_character_id"]
+        if character_id is not None and mid != character_id:
+            continue
+        name = ctx.master.characters.get(mid, {}).get("name", "")
+        if q and not any(q in s.casefold() for s in (name, row["title"], str(mid), str(row["id"]))):
+            continue
+        col = collections.get(mid, {})
+        stories.append(dict(row, **_story_info(row), character_name=name, owned=mid in owned,
+                            max_lv=col.get("max_lv", 0),
+                            read=(row["number"] or row["id"]) in col.get("story_status", ())))
+    return dict(total=len(stories), stories=stories[page])
+
+
+def _memories(ctx, conn, q, page):
+    owned = {r["m_memory_id"]: r for r in ctx.save.get_memories(conn)}
+    rows = [r for r in ctx.master.memories.values() if q in str(r["id"]) or q in r["name"].casefold()]
+    memories = []
+    for row in rows[page]:
+        mid = row["id"]
+        saved = owned.get(mid, {})
+        memories.append(dict(row, m_memory_id=mid, stories=ctx.master.memory_stories.get(mid, []),
+                             t_memory_id=saved.get("id"), piece_num=saved.get("piece_num", 0),
+                             read_m_story_ids=saved.get("read_m_story_ids", [])))
+    return dict(total=len(rows), memories=memories)
+
+
+def _customize(ctx, conn):
+    profile = ctx.save.get_profile(conn) or {}
+    unlocked = {r[0] for r in conn.execute("SELECT m_home_customize_id FROM t_home_customize")}
+    rows = _master_rows(ctx.master, "SELECT id,name,custom_type,file_name,default_flg "
+                        "FROM m_homecustomize ORDER BY id")
+
+    def choices(kind):
+        return [dict(row, unlocked=row["default_flg"] == 1 or row["id"] in unlocked)
+                for row in rows.values() if row["custom_type"] == kind]
+
+    return dict(backgrounds=choices(1), bgms=choices(2), home_bg_image_id=profile.get("home_bg_image_id", 0),
+                home_bg_music_id=profile.get("home_bg_music_id", 0))
+
+
+def _codex(ctx, conn, kind, q, page, owned_only):
+    counts = {}
+    entries = []
+    for name, singular in _COLLECTIONS.items():
+        table = getattr(ctx.master, name)
+        collection = {row["m_" + singular + "_id"]: row
+                      for row in _many(conn, "t_" + singular + "_collection")}
+        counts[name] = dict(owned=len(collection.keys() & table.keys()), total=len(table))
+        if name == kind:
+            for mid, row in sorted(table.items()):
+                if owned_only and mid not in collection:
+                    continue
+                if q in str(mid) or q in row["name"].casefold():
+                    entries.append(dict(_pick(row, _FIELDS[name]), owned=mid in collection,
+                                        collection=collection.get(mid)))
+    return dict(counts=counts, kind=kind, total=len(entries), entries=entries[page])
+
+
+def _progression(ctx, conn, cid):
+    char = ctx.save.get_character(conn, cid)
+    if not char or char["del_flg"]:
+        return _json(404, {"error": "Character not owned"})
+    master = ctx.master
+    mid = char["m_character_id"]
+    base = master.characters.get(mid)
+    if not base:
+        return _json(404, {"error": "Unknown character"})
+    commands = _master_rows(master, "SELECT id,name,icon_type,attr,max_lv,sp_min,description FROM m_command")
+    skills = _master_rows(master, "SELECT id,name,description FROM m_leaderskill")
+    learned = []
+    for row in ctx.save.get_character_commands(conn, cid):
+        info = commands.get(row["m_command_id"], {})
+        learned.append(dict(row, name=info.get("name", ""), icon_type=info.get("icon_type", 0),
+                            attr=info.get("attr", 0), max_lv=info.get("max_lv", 0),
+                            sp_min=info.get("sp_min", 0), description=info.get("description", "")))
+    evilities = []
+    for slot in range(4):
+        sid = char[f"m_leader_skill_id_sub_{slot}"] if slot else char["m_leader_skill_id"]
+        skill = skills.get(sid, {})
+        active = not slot or char[f"unlock_m_leader_skill_sub_{slot}"]
+        evilities.append(dict(slot=slot, id=sid, unlocked=bool(sid and active),
+                              name=skill.get("name", ""), description=skill.get("description", "")))
+    rows = _master_rows(master, "SELECT * FROM m_characterretrofit ORDER BY order_no,id",
+                        group="m_character_id")
+    unlocked = set(char["m_character_retrofit_ids"])
+    retrofits = []
+    for row in rows.get(mid, ()):
+        kind, value = row["retrofit_type"], row["retrofit_value"]
+        command = commands.get(value, {}) if kind == 1 else {}
+        evility = evilities[value] if kind == 2 and 1 <= value <= 3 else {}
+        retrofits.append(dict(row, unlocked=row["id"] in unlocked, label=_RETROFIT_LABELS.get(kind, ""),
+                              command_name=command.get("name", ""), evility_name=evility.get("name", "")))
+    mana = _master_rows(master, "SELECT * FROM m_manarank ORDER BY mana_rank")
+    wm = _master_rows(master, "SELECT * FROM m_weaponmasteryrank ORDER BY rank", group="character_type")
+    cap = level_cap_for_character(char, unlimited=ctx.config.gacha.mode == "unlimited")
+    return _json(200, dict(character=char, lv_cap=cap, base_rare=base["base_rare"],
+                           character_type=base["character_type"], retrofits=retrofits,
+                           mana_ranks=list(mana.values()), wm_ranks=wm.get(base["character_type"], []),
+                           learned_commands=learned, evilities=evilities))
+
+
+def _town_view(ctx, route, query, param):
+    try:
+        if route.startswith(("character_story/", "progression/")):
+            number = _integer(route.split("/", 1)[1])
+        elif route != "town/customize":
+            limit = _integer(query.get("limit", "200"), maximum=200)
+            offset = _integer(query.get("offset", "0"), minimum=0)
+            page = slice(offset, offset + limit)
+            q = param("q").strip().casefold()
+            mid = (_integer(query["m_character_id"])
+                   if route == "character_stories" and "m_character_id" in query else None)
+    except ValueError:
+        return _json(400, {"error": "Invalid ID or pagination"})
+
+    if route.startswith("character_story/"):
+        return _character_story(ctx.master, number)
+    with ctx.lock, ctx.save.tx() as (conn, _):
+        if route.startswith("progression/"):
+            return _progression(ctx, conn, number)
+        if route == "character_stories":
+            data = _character_story_page(ctx, conn, q, page, mid)
+        elif route == "memories":
+            data = _memories(ctx, conn, q, page)
+        elif route == "town/customize":
+            data = _customize(ctx, conn)
+        else:
+            kind = param("kind", "characters")
+            if kind not in _COLLECTIONS:
+                return _json(400, {"error": "Invalid codex kind"})
+            data = _codex(ctx, conn, kind, q, page, param("owned_only") == "1")
+    return _json(200, data)
+
+
 def handle_client_api(ctx: AppContext, assets: AssetBridge, method: str, path: str,
                       query: dict, audio=None) -> tuple[int, str, bytes]:
     route = path.removeprefix("/client/api/")
+    town = route in ("character_stories", "memories", "town/customize", "codex") or route.startswith(
+        ("character_story/", "progression/"))
     if not path.startswith("/client/api/") or (
-            route not in ("bootstrap", "banners", "stories", "stages", "battle/payload")
+            not town and route not in ("bootstrap", "banners", "stories", "stages", "battle/payload")
             and not route.startswith("story/")):
         return _json(404, {"error": "Unknown route"})
     if method != "GET":
@@ -155,6 +361,9 @@ def handle_client_api(ctx: AppContext, assets: AssetBridge, method: str, path: s
     def param(name, default=""):
         value = query.get(name, default)
         return value[0] if isinstance(value, list) and value else value
+
+    if town:
+        return _town_view(ctx, route, query, param)
 
     try:
         limit = max(1, min(200, int(param("limit", 50 if route == "stories" else 40))))

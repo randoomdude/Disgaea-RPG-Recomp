@@ -529,6 +529,8 @@ class TestClientApiAndStaticRoutes(unittest.TestCase):
             ("/client", "text/html"),
             ("/client/", "text/html"),
             ("/client/styles.css", "text/css"),
+            ("/client/progression_ui.js", "text/javascript"),
+            ("/client/town_ui.js", "text/javascript"),
             ("/client/app.js", "text/javascript"),
         ):
             with self.subTest(path=path):
@@ -539,6 +541,8 @@ class TestClientApiAndStaticRoutes(unittest.TestCase):
                 if expected_mime == "text/html":
                     html = raw.decode("utf-8")
                     self.assertIn("/client/styles.css", html)
+                    self.assertIn("/client/progression_ui.js", html)
+                    self.assertIn("/client/town_ui.js", html)
                     self.assertIn("/client/app.js", html)
 
     def test_static_traversal_and_root_return_404(self) -> None:
@@ -550,22 +554,25 @@ class TestClientApiAndStaticRoutes(unittest.TestCase):
 
     def test_client_files_have_no_literal_http_urls(self) -> None:
         url_re = re.compile(r"https?://", re.IGNORECASE)
-        for name in ("index.html", "styles.css", "app.js"):
+        for name in ("index.html", "styles.css", "app.js", "progression_ui.js", "town_ui.js"):
             text = (CLIENT_DIR / name).read_text(encoding="utf-8")
             with self.subTest(file=name):
                 self.assertIsNone(url_re.search(text), f"Found literal http(s):// in client/{name}")
+                self.assertNotIn("innerHTML", text, f"Found innerHTML in client/{name}")
 
     def test_app_js_node_syntax_check(self) -> None:
         node = shutil.which("node")
         if node is None:
             self.skipTest("node executable not found on PATH")
-        result = subprocess.run(
-            [node, "--check", str(CLIENT_DIR / "app.js")],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(result.returncode, 0, f"node --check failed:\n{result.stderr}")
+        for name in ("app.js", "progression_ui.js", "town_ui.js"):
+            with self.subTest(file=name):
+                result = subprocess.run(
+                    [node, "--check", str(CLIENT_DIR / name)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, f"node --check {name} failed:\n{result.stderr}")
 
 
 class TestLauncher(unittest.TestCase):

@@ -4,11 +4,12 @@ import random
 from itertools import groupby
 
 from .gacha_engine import grant_character
+from .progression import (STATS as _STATS, level_cap_for_character, recalculate_character_stats,
+                          sync_learned_commands)
 from .rpc import ApiError
 from .save import now_str
 
 
-_STATS = ("hp", "atk", "def", "inte", "res", "spd")
 _REWARD_KEYS = ("wave", "no", "rank", "rarity", "type", "id", "num")
 
 
@@ -129,7 +130,18 @@ def get_stage_info(ctx, m_stage_id: int, level: int = 0) -> dict:
                 stage_mission=ctx.master.get_stage_missions(m_stage_id))
 
 
-def _roll(ctx, waves, enemies, rng, rank):
+def _active_boosts(conn):
+    """Use the strongest valid active percentage per type, without stacking."""
+    boosts = {1: 100, 2: 100, 3: 100}
+    for kind, value in conn.execute("SELECT m_boost_type, effect_value FROM t_boost WHERE close_at > ?",
+                                    (now_str(),)):
+        if kind in boosts and type(value) is int and boosts[kind] < value <= 1000:
+            boosts[kind] = value
+    return boosts
+
+
+def _roll(ctx, waves, enemies, rng, rank, drop_percent=100):
+    multiplier = ctx.config.battle.drop_multiplier * drop_percent / 100
     rewards = {"reward_" + key: [] for key in _REWARD_KEYS}
     hl, enemy_list = 0, []
     for group in waves:
@@ -141,7 +153,7 @@ def _roll(ctx, waves, enemies, rng, rank):
             columns = [json.loads(enemy["drop_present_" + key] or "[]")
                        for key in ("type", "id", "num", "rarity", "rate")]
             for kind, mid, num, rarity, rate in zip(*columns):
-                if not kind or not mid or num <= 0 or rng.random() * 1000 >= rate * ctx.config.battle.drop_multiplier:
+                if not kind or not mid or num <= 0 or rng.random() * 1000 >= rate * multiplier:
                     continue
                 values = (group["wave"], pos["position"], rank, rarity, kind, mid, num)
                 for key, value in zip(_REWARD_KEYS, values):
@@ -197,7 +209,7 @@ def start_battle(ctx, conn, delta, *, m_stage_id: int, t_deck_no: int = 0,
                     t_stage=save.get_clear_stage(conn, m_stage_id, stage["rank"]) or
                     dict(m_stage_id=m_stage_id, rank=stage["rank"], clear_flg=0, clear_num=0, lose_num=0),
                     t_status=status, created_at=stamp, updated_at=stamp,
-                    **_roll(ctx, waves, enemies, rng, stage["rank"]))
+                    **_roll(ctx, waves, enemies, rng, stage["rank"], _active_boosts(conn)[3]))
     session = save.create_battle_session(conn, **fields, act_spent=cost, request_json=request_params or {},
                                          response_json=response)
     response["battle_session_id"] = session["id"]
@@ -282,28 +294,17 @@ def _give_exp(ctx, conn, delta, exp, amounts):
         mid = char["m_character_id"]
         party.append(mid)
         total = _number(char["exp_total"] + amount)
-        lv = max(char["lv"], master.compute_level_for_exp(total))
+        cap = level_cap_for_character(char, unlimited=ctx.config.gacha.mode == "unlimited")
+        lv = max(char["lv"], min(cap, master.compute_level_for_exp(total)))
         change = lv - char["lv"]
         fields = dict(lv=lv, exp_total=total, exp=char["exp"] + amount)
         if change:
-            base = master.characters[mid]
             fields["exp"] = total - next(r["need_exp"] for r in master.character_levels_sorted if r["lv"] == lv)
-            for stat in _STATS:
-                fields[stat] = char[stat] + base[stat + "_per_lv"] * change
-            known = {r["m_command_id"] for r in save.get_character_commands(conn, cid)}
-            slots = iter(k for k in (f"m_command_id_{i}" for i in range(1, 5)) if not char[k])
-            commands = []
-            for skill in sorted(master.character_commands.get(mid, []), key=lambda r: (r["lv"], r["id"])):
-                cmd = skill["m_command_id"]
-                if skill["learn_type"] == 1 and skill["lv"] <= lv and cmd not in known:
-                    commands.append(dict(t_character_id=cid, m_command_id=cmd, lv=1))
-                    known.add(cmd)
-                    slot = next(slots, None)
-                    if slot:
-                        fields[slot] = cmd
-            save.insert_character_commands(conn, delta, commands)
+            fields.update(recalculate_character_stats(master, dict(char, lv=lv)))
+        char = save.update_character(conn, delta, cid, **fields)
+        if change:
+            commands, _ = sync_learned_commands(save, master, conn, delta, char)
             learned.extend(dict(chara_id=cid, chara_lv=lv, command_id=r["m_command_id"]) for r in commands)
-        save.update_character(conn, delta, cid, **fields)
         save.upsert_character_collection(conn, delta, mid, lv)
     return learned, party
 
@@ -353,6 +354,26 @@ def _drop_result(hl, rewards, rank, delta):
                 after_t_item=owned(1), stones=[])
 
 
+def _fold_record_delta(ctx, conn, delta, common_battle_result, *, lost: bool):
+    values = (common_battle_result or {}).get("record_delta")
+    if not isinstance(values, dict):
+        values = {}
+
+    def bounded(key, limit):
+        n = values.get(key)
+        return min(n, limit) if type(n) is int and n > 0 else 0
+
+    record = ctx.save.get_record(conn)
+    ctx.save.update_record(
+        conn, delta,
+        defeat_total=record["defeat_total"] + int(lost),
+        damage_taken_total=record["damage_taken_total"] + bounded("damage_taken", 10**12),
+        killed_character_total=record["killed_character_total"] + bounded("kos", 5),
+        damage_max=max(record["damage_max"], bounded("damage_max", 10**12)),
+        tower_attack_total=record["tower_attack_total"] + bounded("tower_attacks", 1000),
+    )
+
+
 def end_battle(ctx, conn, delta, *, result: int, m_stage_id: int | None = None,
                battle_session_id: int | None = None,
                battle_exp_data: list | dict | None = None, common_battle_result: dict | None = None,
@@ -369,10 +390,14 @@ def end_battle(ctx, conn, delta, *, result: int, m_stage_id: int | None = None,
     flags = [] if stage_mission is None else stage_mission
     _require(isinstance(flags, list) and all(type(v) is int and v >= 0 for v in flags), "Invalid missions")
     stage = _stage(ctx, sid)
-    exp = int(stage["exp"] * ctx.config.battle.exp_multiplier) if result == 2 else 0
+    boosts = _active_boosts(conn)
+    base_exp = int(stage["exp"] * ctx.config.battle.exp_multiplier) if result == 2 else 0
+    exp = base_exp * boosts[1] // 100
     exp_input = None if ctx.config.battle.mode == "authentic" else battle_exp_data
-    amounts = _exp_amounts(exp_input, session["t_character_ids"], exp) if result == 2 else {}
+    amounts = _exp_amounts(exp_input, session["t_character_ids"], base_exp) if result == 2 else {}
+    amounts = {cid: amount * boosts[1] // 100 for cid, amount in amounts.items()}
     _require(save.end_battle_session(conn, session["id"]), "No active battle session")
+    _fold_record_delta(ctx, conn, delta, common_battle_result, lost=result == 1)
     if result == 1:
         old = save.get_clear_stage(conn, sid, rank) or {}
         row = save.upsert_clear_stage(conn, delta, sid, rank, lose_num=old.get("lose_num", 0) + 1)
@@ -392,7 +417,7 @@ def end_battle(ctx, conn, delta, *, result: int, m_stage_id: int | None = None,
                                       rolled["reward_num"], rolled["reward_rarity"]):
         rewards.append(grant_present_reward(ctx, conn, delta, present_type=kind, present_id=mid,
                                             present_num=num, present_rarity=rarity))
-    hl = max(rolled["pre_rolled_hl"], exp * ctx.config.battle.hl_per_exp)
+    hl = max(rolled["pre_rolled_hl"], base_exp * ctx.config.battle.hl_per_exp) * boosts[2] // 100
     if hl:
         save.add_item(conn, delta, 101, hl)
     before, after = _missions(ctx, conn, delta, stage, flags, rewards)

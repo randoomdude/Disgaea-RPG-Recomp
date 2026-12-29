@@ -68,6 +68,7 @@ const S = {
   boot: null, status: {}, record: {}, chars: [], cmds: [], stones: [], items: [], profile: {}, cfg: null,
   tab: 'home', tok: 0, cleanup: null, netDown: false,
   weapons: [], equips: [], decks: [],
+  presentsCount: 0, innocents: [], townSubtab: 'presents', customizeCache: null,
 };
 let pending = 0, rid = 0;
 const busy = (d) => { pending = Math.max(0, pending + d); $('#loadbar').classList.toggle('on', pending > 0); };
@@ -216,6 +217,7 @@ async function loadPlayer() {
   S.cmds = r.after_t_character_commands || [];
   S.stones = r.after_stone_sum || [];
   S.items = r.after_t_items || [];
+  S.presentsCount = num(r.after_present_count);
   renderHud();
   return r;
 }
@@ -232,8 +234,13 @@ async function loadCfg() {
   return S.cfg;
 }
 async function loadGear() {
-  const [w, e, d] = await Promise.all([rpc('player/weapons'), rpc('player/equipments'), rpc('player/decks')]);
-  S.weapons = Array.isArray(w) ? w : []; S.equips = Array.isArray(e) ? e : []; S.decks = Array.isArray(d) ? d : [];
+  const [w, e, d, inn] = await Promise.all([
+    rpc('player/weapons'), rpc('player/equipments'), rpc('player/decks'), rpc('player/innocents'),
+  ]);
+  S.weapons = Array.isArray(w) ? w : [];
+  S.equips = Array.isArray(e) ? e : [];
+  S.decks = Array.isArray(d) ? d : [];
+  S.innocents = Array.isArray(inn) ? inn : [];
 }
 
 const silent = () => {};
@@ -263,7 +270,27 @@ function soundChip() {
 }
 
 /* ================= HUD / nav ================= */
-const TABS = [['home', 'Home'], ['summon', 'Summon'], ['roster', 'Roster & Party'], ['story', 'Story'], ['battle', 'Battle'], ['settings', 'Settings']];
+const TABS = [['home', 'Home'], ['summon', 'Summon'], ['roster', 'Roster & Party'], ['town', 'Town'], ['story', 'Story'], ['battle', 'Battle'], ['settings', 'Settings']];
+let townUi = null;
+function openTown(subtab) {
+  S.townSubtab = subtab || 'presents';
+  if (S.tab === 'town' && townUi && townUi.setSubtab) {
+    townUi.setSubtab(S.townSubtab);
+    return;
+  }
+  show('town');
+}
+function presentsChip() {
+  const count = num(S.presentsCount);
+  return h('button', {
+    type: 'button',
+    class: 'btn small hud-presents' + (count > 0 ? ' has-presents' : ''),
+    text: '🎁 ' + fmt(count),
+    title: 'Presents (' + fmt(count) + ' waiting)',
+    'aria-label': 'Open Presents (' + fmt(count) + ')',
+    on: { click: () => openTown('presents') },
+  });
+}
 function renderHud() {
   const master = $('#audio-mute-master');
   if (master) master.checked = AUDIO.state().muted.master;
@@ -278,6 +305,7 @@ function renderHud() {
     cell('Free Quartz', fmt(stoneNum(0)), 'purple'), cell('Paid Quartz', fmt(stoneNum(1)), 'pink'),
     cell('HL', fmt(hlNum()), 'gold'),
     cell('Mode', h('span', { class: 'badge gold', text: mode })),
+    presentsChip(),
     soundChip(),
     cell('Assets', [h('span', { class: 'dot ' + (assets ? 'ok' : 'bad') }), assets ? 'Ready' : 'SVG fallback']),
   );
@@ -305,13 +333,34 @@ const spinner = () => h('div', { class: 'spinner' });
 
 /* ================= HOME ================= */
 async function homeScreen(v, tok) {
-  AUDIO.playBgm('bgm_home_custom', { fallback: 'bgm_memorial' });
   await loadPlayer(); await loadProfile(); renderHud();
+  if (!alive(tok)) return;
+  let bgId = 1002;
+  let bgmName = 'bgm_home_custom';
+  const wantBg = num(S.profile.home_bg_image_id);
+  const wantBgm = num(S.profile.home_bg_music_id);
+  if (wantBg > 0 || wantBgm > 0) {
+    try {
+      if (!S.customizeCache) S.customizeCache = await getJSON('/client/api/town/customize');
+    } catch (_) { /* fall back cleanly to defaults */ }
+    if (!alive(tok)) return;
+    const cache = S.customizeCache || {};
+    if (wantBg > 0 && Array.isArray(cache.backgrounds)) {
+      const hit = cache.backgrounds.find((b) => num(b.id) === wantBg);
+      if (hit && hit.unlocked && hit.file_name) bgId = hit.file_name;
+    }
+    if (wantBgm > 0 && Array.isArray(cache.bgms)) {
+      const hit = cache.bgms.find((m) => num(m.id) === wantBgm);
+      if (hit && hit.unlocked && hit.file_name) bgmName = hit.file_name;
+    }
+  }
+  AUDIO.playBgm(bgmName, { fallback: bgmName === 'bgm_home_custom' ? 'bgm_memorial' : 'bgm_home_custom' });
   let hist = [];
   try { const j = await getJSON('/admin/history?limit=12'); hist = (j && j.history) || []; } catch (_) { /* optional */ }
   if (!alive(tok)) return;
   const favId = num(S.status.favorite_m_char_id) || (S.chars[0] ? num(S.chars[0].m_character_id) : 1) || 1;
-  const hero = h('div', { class: 'hero', style: { 'background-image': 'url(' + bgUrl(1002) + ')' } });
+  const homeBg = bgUrl(bgId);
+  const hero = h('div', { class: 'hero', style: { 'background-image': 'url(' + homeBg + ')' } });
   const nameIn = h('input', { type: 'text', value: playerName(), maxlength: '24', 'aria-label': 'Player name' });
   const saveName = actBtn('Rename', 'small', async () => {
     const n = nameIn.value.trim(); if (!n) return toast('Name cannot be empty', 'err');
@@ -335,11 +384,24 @@ async function homeScreen(v, tok) {
       h('div', { class: 'row' },
         h('button', { class: 'btn primary', text: 'Summon', on: { click: () => show('summon') } }),
         h('button', { class: 'btn', text: 'Roster', on: { click: () => show('roster') } }),
+        h('button', { class: 'btn', text: 'Town', on: { click: () => openTown('presents') } }),
         h('button', { class: 'btn', text: 'Story', on: { click: () => show('story') } }),
         h('button', { class: 'btn danger', text: 'Battle', on: { click: () => show('battle') } })),
       h('div', {}, h('h3', { text: 'Recent pulls' }), feed)));
-  // swap in home backdrop; fall back silently to the gradient if missing
-  const probe = new Image(); probe.onerror = () => { hero.style.removeProperty('background-image'); }; probe.src = bgUrl(1002);
+  // swap in home backdrop; fall back to default 1002 or silently to the gradient if missing
+  const defaultBg = bgUrl(1002);
+  const probe = new Image();
+  probe.onerror = () => {
+    if (homeBg !== defaultBg) {
+      const fb = new Image();
+      fb.onerror = () => { hero.style.removeProperty('background-image'); };
+      fb.onload = () => { hero.style.setProperty('background-image', 'url(' + defaultBg + ')'); };
+      fb.src = defaultBg;
+    } else {
+      hero.style.removeProperty('background-image');
+    }
+  };
+  probe.src = homeBg;
   clear(v).append(hero);
 }
 
@@ -479,7 +541,18 @@ function showReveal(results, owned, b, n) {
 }
 
 /* ================= ROSTER ================= */
-const RO = { q: '', rar: 0, sort: 'rarity', sel: null, deckNo: 1, draft: null };
+const RO = { q: '', rar: 0, sort: 'rarity', sel: null, deckNo: 1, draft: null, progTab: 'train' };
+const PROG_TAB_KEYS = { Train: 'train', 'NE & Awaken': 'retrofit', 'Mana & WM': 'mana', Skills: 'skills' };
+let progUi = null;
+let progCharId = null;
+let progContainer = null;
+function destroyProgUi() {
+  const ui = progUi;
+  progUi = null;
+  progCharId = null;
+  progContainer = null;
+  if (ui) { try { ui.destroy(); } catch (_) { /* ignore */ } }
+}
 const selChar = () => S.chars.find((c) => c.id === RO.sel) || null;
 function sortedChars() {
   const q = RO.q.toLowerCase();
@@ -519,10 +592,14 @@ function gearSelect(list, current, mkey, tbl) {
   sel.addEventListener('change', setIcon); setIcon();
   return { sel, row: h('div', { class: 'gear' }, icon, sel) };
 }
-function renderInspector() {
-  const box = $('#ro-insp'); if (!box) return; clear(box);
+function renderInspector({ preserveProg = false } = {}) {
+  const box = $('#ro-insp'); if (!box) return;
   const c = selChar();
-  if (!c) return box.append(empty('Select a character to inspect.'));
+  if (!c) {
+    destroyProgUi();
+    clear(box).append(empty('Select a character to inspect.'));
+    return;
+  }
   const m = cm(c.m_character_id) || {};
   const locked = !!num(c.lock_flg), fav = isFav(c);
   const stats = h('div', { class: 'statgrid' }, [['HP', 'hp'], ['ATK', 'atk'], ['DEF', 'def'], ['INT', 'inte'], ['RES', 'res'], ['SPD', 'spd']].map(([l, k]) => h('div', {}, l, h('b', { text: fmt(c[k]) }))));
@@ -539,28 +616,64 @@ function renderInspector() {
     const eq = ge.map((g) => num(g.sel.value)); const ids = eq.filter(Boolean);
     if (new Set(ids).size !== ids.length) return toast('Same armor chosen twice', 'err');
     await rpc('player/change_chara_equipment', { t_character_id: c.id, set_weapon_id_list: [num(gw.sel.value)], set_equipment_id_list: eq });
-    await loadGear(); toast('Gear saved', 'ok'); renderInspector();
+    await loadGear(); toast('Gear saved', 'ok'); renderInspector({ preserveProg: true });
   });
   const starter = actBtn('Grant Starter Gear', 'small', async () => {
     await adminPost('/admin/grant', { m_weapon_id: 10001 }); await adminPost('/admin/grant', { m_equipment_id: 10001 });
-    await loadGear(); toast('Starter gear granted', 'ok'); renderInspector();
+    await loadGear(); toast('Starter gear granted', 'ok'); renderInspector({ preserveProg: true });
   });
-  box.append(
-    h('div', { class: 'card col' },
-      img('illust', c.m_character_id, 'illust', charName(c.m_character_id), 1),
-      h('div', { class: 'row sp' }, h('h3', { text: charName(c.m_character_id) + (c.nickname ? ' “' + c.nickname + '”' : '') }), h('span', { class: 'badge gold', text: '★' + rarityOf(c) + '  Lv ' + num(c.lv) })),
-      h('div', { class: 'chips' }, h('span', { class: 'chip', text: m.class_name_1 || 'Class —' }), num(c.rebirth_num) ? h('span', { class: 'chip', text: 'Rebirth ' + c.rebirth_num }) : null, h('span', { class: 'chip', text: 'ID ' + c.m_character_id })),
-      stats, h('h4', { text: 'Skills' }), skills,
-      h('div', { class: 'row' },
-        actBtn(locked ? '🔒 Unlock' : 'Lock', 'small' + (locked ? ' on' : ''), async () => { await rpc('player/update_chara_detail', { t_character_id: c.id, lock_flg: locked ? 0 : 1 }); await afterChar(); }),
-        actBtn(fav ? '❤ Unfavorite' : '♡ Favorite', 'small' + (fav ? ' on' : ''), async () => { await rpc('player/update_chara_detail', { t_character_id: c.id, favorite_flg: fav ? 0 : 1 }); await afterChar(); }),
-        actBtn('Rename', 'small', async () => { const n = await promptModal('Rename character', 'Nickname', c.nickname || ''); if (n == null) return; await rpc('player/update_chara_detail', { t_character_id: c.id, nickname: n.trim() }); await afterChar(); }),
-        actBtn('Rebirth', 'small', async () => { if (!(await confirmModal('Rebirth', 'Rebirth ' + charName(c.m_character_id) + '? Level resets.', 'Rebirth'))) return; await rpc('character/rebirth', { t_character_id: c.id }); toast('Reborn!', 'ok'); await afterChar(); }),
-        actBtn('Level +10', 'small', async () => { await rpc('character/status_up', { t_character_id: c.id, lv: num(c.lv) + 10 }); toast('Leveled up', 'ok'); await afterChar(); }),
-        (() => { const b = actBtn('Sell', 'small danger', async () => { if (!(await confirmModal('Sell character', 'Sell ' + charName(c.m_character_id) + '? This cannot be undone.', 'Sell', true))) return; await rpc('character/sells', { t_character_ids: [c.id] }); RO.sel = null; toast('Sold', 'ok'); await afterChar(); }); if (locked) { b.disabled = true; b.title = 'Unlock first'; b.dataset.locked = '1'; } return b; })()),
-      h('h4', { text: 'Gear' }), h('div', { class: 'col' }, h('label', { class: 'dim', text: 'Weapon' }), gw.row,
-        h('label', { class: 'dim', text: 'Armor 1–3' }), ge.map((g) => g.row)),
-      h('div', { class: 'row' }, saveGear, starter)));
+  const summary = h('div', { class: 'card col' },
+    img('illust', c.m_character_id, 'illust', charName(c.m_character_id), 1),
+    h('div', { class: 'row sp' }, h('h3', { text: charName(c.m_character_id) + (c.nickname ? ' “' + c.nickname + '”' : '') }), h('span', { class: 'badge gold', text: '★' + rarityOf(c) + '  Lv ' + num(c.lv) })),
+    h('div', { class: 'chips' }, h('span', { class: 'chip', text: m.class_name_1 || 'Class —' }), num(c.rebirth_num) ? h('span', { class: 'chip', text: 'Rebirth ' + c.rebirth_num }) : null, h('span', { class: 'chip', text: 'ID ' + c.m_character_id })),
+    stats, h('h4', { text: 'Skills' }), skills,
+    h('div', { class: 'row' },
+      actBtn(locked ? '🔒 Unlock' : 'Lock', 'small' + (locked ? ' on' : ''), async () => { await rpc('player/update_chara_detail', { t_character_id: c.id, lock_flg: locked ? 0 : 1 }); await afterChar(); }),
+      actBtn(fav ? '❤ Unfavorite' : '♡ Favorite', 'small' + (fav ? ' on' : ''), async () => { await rpc('player/update_chara_detail', { t_character_id: c.id, favorite_flg: fav ? 0 : 1 }); await afterChar(); }),
+      actBtn('Rename', 'small', async () => { const n = await promptModal('Rename character', 'Nickname', c.nickname || ''); if (n == null) return; await rpc('player/update_chara_detail', { t_character_id: c.id, nickname: n.trim() }); await afterChar(); }),
+      (() => { const b = actBtn('Sell', 'small danger', async () => { if (!(await confirmModal('Sell character', 'Sell ' + charName(c.m_character_id) + '? This cannot be undone.', 'Sell', true))) return; await rpc('character/sells', { t_character_ids: [c.id] }); RO.sel = null; toast('Sold', 'ok'); await afterChar(); }); if (locked) { b.disabled = true; b.title = 'Unlock first'; b.dataset.locked = '1'; } return b; })()),
+    h('h4', { text: 'Gear' }), h('div', { class: 'col' }, h('label', { class: 'dim', text: 'Weapon' }), gw.row,
+      h('label', { class: 'dim', text: 'Armor 1–3' }), ge.map((g) => g.row)),
+    h('div', { class: 'row' }, saveGear, starter));
+
+  let summaryBox = $('#ro-summary', box);
+  let progCard = $('#ro-prog-card', box);
+  let progBox = $('#ro-prog', box);
+  if (!summaryBox || !progBox || !progCard) {
+    destroyProgUi();
+    summaryBox = h('div', { id: 'ro-summary' });
+    progBox = h('div', { id: 'ro-prog' });
+    progBox.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.prog-tab') : null;
+      if (!btn) return;
+      const key = PROG_TAB_KEYS[btn.textContent.trim()];
+      if (key) RO.progTab = key;
+    });
+    progCard = h('div', { id: 'ro-prog-card', class: 'card col' }, h('h4', { text: 'Progression' }), progBox);
+    clear(box).append(summaryBox, progCard);
+  }
+  clear(summaryBox).append(summary);
+
+  const canKeep = preserveProg && progUi && progCharId === c.id && progContainer === progBox && progBox.isConnected;
+  if (canKeep) return;
+  destroyProgUi();
+  if (!window.ProgressionUI || !window.ProgressionUI.mount) {
+    clear(progBox).append(h('span', { class: 'dim', text: 'Progression UI module is unavailable.' }));
+    return;
+  }
+  const onProgUpdated = async () => {
+    await Promise.all([loadPlayer(), loadGear()]);
+    renderRosterGrid();
+    renderDeck();
+    renderInspector({ preserveProg: true });
+  };
+  progCharId = c.id;
+  progContainer = progBox;
+  progUi = window.ProgressionUI.mount(progBox, {
+    char: c, chars: S.chars, decks: S.decks, config: S.cfg, boot: S.boot, items: S.items, cmds: S.cmds,
+    initialSubtab: RO.progTab || 'train',
+    deps: { h, img, getJSON, rpc, toast, confirmModal, onUpdated: onProgUpdated },
+  });
 }
 function loadDraft() {
   const d = S.decks.find((x) => num(x.deck_no) === RO.deckNo);
@@ -608,6 +721,7 @@ function renderDeck() {
 async function rosterScreen(v, tok) {
   await loadPlayer(); await loadGear();
   if (!alive(tok)) return;
+  S.cleanup = destroyProgUi;
   if (!selChar()) { const list = sortedChars(); RO.sel = list.length ? list[0].id : null; }
   loadDraft();
   const search = h('input', { type: 'search', placeholder: 'Search roster…', value: RO.q });
@@ -622,44 +736,177 @@ async function rosterScreen(v, tok) {
   renderRosterGrid(); renderInspector(); renderDeck();
 }
 
+/* ================= TOWN ================= */
+async function townScreen(v, tok) {
+  await Promise.all([loadPlayer(), loadProfile(), loadGear()]);
+  if (!alive(tok)) return;
+  const box = h('div', { id: 'town-root' });
+  clear(v).append(h('h2', { text: 'Town' }), box);
+  if (!window.TownUI || !window.TownUI.mount) {
+    box.append(empty('Town UI module is unavailable.'));
+    return;
+  }
+  const getOpts = () => ({
+    boot: S.boot, status: S.status, record: S.record, profile: S.profile,
+    items: S.items, weapons: S.weapons, equips: S.equips, innocents: S.innocents,
+  });
+  const ui = window.TownUI.mount(box, {
+    ...getOpts(),
+    initialSubtab: S.townSubtab || 'presents',
+    deps: {
+      h, img, getJSON, rpc, toast, confirmModal, openModal, audio: AUDIO,
+      onUpdated: async () => {
+        await Promise.all([loadPlayer(), loadProfile(), loadGear()]);
+        S.customizeCache = null;
+        if (alive(tok) && townUi === ui) ui.refresh(getOpts());
+      },
+    },
+  });
+  townUi = ui;
+  S.cleanup = () => {
+    if (townUi === ui) townUi = null;
+    ui.destroy();
+  };
+}
+
 /* ================= STORY ================= */
-const ST = { audioKey: '', q: '', items: [], sel: null, talks: [], idx: 0, title: '', timer: null, req: 0 };
+const STORY_MODES = [['stages', 'Stage Stories'], ['charas', 'Character Stories'], ['memories', 'Memories']];
+const ST = { mode: 'stages', audioKey: '', q: '', offset: 0, items: [], sel: null, talks: [], idx: 0, title: '', timer: null, req: 0, listReq: 0 };
 function stopAuto() { if (ST.timer) { clearInterval(ST.timer); ST.timer = null; } const b = $('#vn-auto'); if (b) b.classList.remove('on'); }
 async function storyScreen(v, tok) {
   await loadPlayer(); await loadProfile();
   if (!alive(tok)) return;
-  S.cleanup = () => { stopAuto(); ST.audioKey = ''; };
+  S.cleanup = () => { stopAuto(); ST.audioKey = ''; ST.req++; ST.listReq++; };
+  const tabsBar = h('div', { class: 'story-tabs' });
+  const renderTabs = () => {
+    clear(tabsBar);
+    STORY_MODES.forEach(([key, label]) => tabsBar.append(h('button', {
+      type: 'button',
+      class: 'btn small' + (ST.mode === key ? ' active' : ''),
+      'aria-pressed': String(ST.mode === key),
+      text: label,
+      on: { click: () => {
+        if (ST.mode === key) return;
+        stopAuto();
+        ST.mode = key; ST.offset = 0; ST.audioKey = ''; ST.sel = null; ST.talks = []; ST.idx = 0; ST.title = ''; ST.req++;
+        renderTabs(); loadStoryList(); renderVN();
+      } },
+    })));
+  };
+  renderTabs();
   const search = h('input', { type: 'search', placeholder: 'Search stories…', value: ST.q });
-  search.addEventListener('input', debounce(() => { ST.q = search.value.trim(); loadStoryList(); }, 300));
-  clear(v).append(h('h2', { text: 'Story Viewer' }), h('div', { class: 'toolbar' }, search),
+  search.addEventListener('input', debounce(() => { ST.q = search.value.trim(); ST.offset = 0; loadStoryList(); }, 300));
+  clear(v).append(h('h2', { text: 'Story Viewer' }), h('div', { class: 'toolbar' }, tabsBar, search),
     h('div', { class: 'story-wrap' }, h('div', { id: 'st-list', class: 'list' }), h('div', { id: 'st-vn' })));
   renderVN(); loadStoryList();
 }
 async function loadStoryList() {
   const box = $('#st-list'); if (!box) return; clear(box).append(spinner());
   const tok = S.tok;
+  const mode = ST.mode;
+  const lreq = ++ST.listReq;
+  const limit = mode === 'stages' ? 50 : 200;
+  const offset = Math.max(0, num(ST.offset));
+  const addPager = (total) => {
+    total = num(total);
+    if (total <= limit) return;
+    box.append(h('div', { class: 'pager' },
+      h('button', { type: 'button', class: 'btn small', text: '‹ Prev', disabled: offset <= 0,
+        on: { click: () => { ST.offset = Math.max(0, offset - limit); loadStoryList(); } } }),
+      h('span', { class: 'dim', text: (offset + 1) + '–' + Math.min(total, offset + limit) + ' / ' + fmt(total) }),
+      h('button', { type: 'button', class: 'btn small', text: 'Next ›', disabled: offset + limit >= total,
+        on: { click: () => { ST.offset = offset + limit; loadStoryList(); } } })));
+  };
   try {
-    const j = await getJSON('/client/api/stories?' + qs({ q: ST.q, limit: 50, offset: 0 }));
-    if (!alive(tok) || !$('#st-list')) return;
+    if (mode === 'charas') {
+      const j = await getJSON('/client/api/character_stories?' + qs({ q: ST.q, limit, offset }));
+      if (!alive(tok) || lreq !== ST.listReq || mode !== ST.mode || !$('#st-list')) return;
+      const l = (j.stories || []).slice();
+      ST.items = l; clear(box);
+      if (!l.length) return box.append(empty('No character stories found.'));
+      l.forEach((s) => {
+        const isSel = ST.sel && ST.sel.mode === 'charas' && num(ST.sel.id) === num(s.id);
+        box.append(h('button', {
+          class: 'item' + (isSel ? ' sel' : ''),
+          on: { click: () => openStory({ ...s, mode: 'charas' }) },
+        },
+        h('div', { text: (s.read ? '✓ ' : '') + (s.title || s.character_name || 'Character Story ' + s.id) }),
+        h('small', { text: (s.character_name || charName(s.m_character_id)) + '  ·  Lv ' + num(s.lv) + '  ·  #' + s.id })));
+      });
+      addPager(j.total);
+      return;
+    }
+    if (mode === 'memories') {
+      const j = await getJSON('/client/api/memories?' + qs({ q: ST.q, limit, offset }));
+      if (!alive(tok) || lreq !== ST.listReq || mode !== ST.mode || !$('#st-list')) return;
+      const l = (j.memories || []).slice();
+      ST.items = l; clear(box);
+      if (!l.length) return box.append(empty('No memories found.'));
+      l.forEach((mem) => {
+        const readSet = new Set(Array.isArray(mem.read_m_story_ids) ? mem.read_m_story_ids.map((x) => num(x)) : []);
+        const stories = Array.isArray(mem.stories) ? mem.stories : [];
+        const btns = h('div', { class: 'memory-stories' }, stories.length
+          ? stories.map((st) => {
+            const sid = num(st.m_story_id);
+            const isRead = readSet.has(sid);
+            const isSel = ST.sel && ST.sel.mode === 'memories' && num(ST.sel.m_memory_id) === num(mem.m_memory_id) && num(ST.sel.m_story_id) === sid;
+            return h('button', {
+              type: 'button',
+              class: 'btn small' + (isSel ? ' on' : ''),
+              text: (isRead ? '✓ ' : '') + 'Lv ' + num(st.level, 1) + ' · #' + sid,
+              on: { click: () => openStory({
+                mode: 'memories',
+                m_memory_id: mem.m_memory_id,
+                t_memory_id: mem.t_memory_id,
+                m_story_id: sid,
+                title: (mem.name || 'Memory #' + mem.m_memory_id) + ' — Lv ' + num(st.level, 1),
+                read: isRead,
+              }) },
+            });
+          })
+          : h('small', { class: 'dim', text: 'No story episodes.' }));
+        box.append(h('div', { class: 'item memory-item' },
+          h('div', { text: mem.name || ('Memory #' + mem.m_memory_id) }),
+          h('small', { text: '#' + mem.m_memory_id + (mem.piece_num ? '  ·  Pieces ' + mem.piece_num : '') }),
+          btns));
+      });
+      addPager(j.total);
+      return;
+    }
+    const j = await getJSON('/client/api/stories?' + qs({ q: ST.q, limit, offset }));
+    if (!alive(tok) || lreq !== ST.listReq || mode !== ST.mode || !$('#st-list')) return;
     let l = (j.stories || []).slice(); l.sort((a, b) => (num(b.m_stage_id) === 101101) - (num(a.m_stage_id) === 101101));
     ST.items = l; clear(box);
     if (!l.length) return box.append(empty('No stories found.'));
-    l.forEach((s) => box.append(h('button', { class: 'item' + (ST.sel && ST.sel.m_story_id === s.m_story_id ? ' sel' : ''), on: { click: () => openStory(s) } },
-      h('div', { text: (s.cleared ? '✓ ' : '') + (s.title || s.stage_name || 'Story ' + s.m_story_id) }), h('small', { text: (s.stage_name || '') + '  ·  stage ' + s.m_stage_id }))));
-  } catch (e) { if ($('#st-list')) clear(box).append(empty('Failed to load stories: ' + errMsg(e))); }
+    l.forEach((s) => box.append(h('button', {
+      class: 'item' + (ST.sel && (!ST.sel.mode || ST.sel.mode === 'stages') && ST.sel.m_story_id === s.m_story_id ? ' sel' : ''),
+      on: { click: () => openStory({ ...s, mode: 'stages' }) },
+    },
+    h('div', { text: (s.cleared ? '✓ ' : '') + (s.title || s.stage_name || 'Story ' + s.m_story_id) }), h('small', { text: (s.stage_name || '') + '  ·  stage ' + s.m_stage_id }))));
+    addPager(j.total);
+  } catch (e) {
+    if (alive(tok) && lreq === ST.listReq && $('#st-list')) clear(box).append(empty('Failed to load stories: ' + errMsg(e)));
+  }
 }
 async function openStory(s) {
-  stopAuto(); ST.audioKey = ''; const req = ++ST.req; ST.sel = s; ST.talks = []; ST.idx = 0; ST.title = s.title || '';
-  const id = num(s.m_story_id, -1); if (id < 0) return toast('Invalid story id', 'err');
+  stopAuto(); ST.audioKey = '';
+  const req = ++ST.req;
   const tok = S.tok;
+  const mode = s.mode || 'stages';
+  ST.sel = { ...s, mode };
+  ST.talks = []; ST.idx = 0; ST.title = s.title || '';
+  const id = mode === 'charas' ? num(s.id != null ? s.id : s.m_character_story_id, -1) : num(s.m_story_id, -1);
+  if (id < 0) return toast('Invalid story id', 'err');
+  const url = mode === 'charas' ? '/client/api/character_story/' + id : '/client/api/story/' + id;
   try {
-    const j = await getJSON('/client/api/story/' + id);
+    const j = await getJSON(url);
     if (!alive(tok) || req !== ST.req) return;
     ST.talks = (j && j.talks) || []; ST.title = (j && j.title) || s.title || '';
   } catch (e) {
     if (!alive(tok) || req !== ST.req) return;
     fail(e);
   }
+  if (!alive(tok) || req !== ST.req) return;
   loadStoryList(); renderVN();
 }
 function renderVN() {
@@ -668,7 +915,11 @@ function renderVN() {
   if (!stageObj) return box.append(empty('Pick a story from the list.'));
   if (!ST.talks.length) return box.append(empty('This story has no dialogue.'));
   const t = ST.talks[ST.idx]; const last = ST.talks.length - 1;
-  const key = stageObj.m_story_id + ':' + ST.idx;
+  const mode = stageObj.mode || 'stages';
+  const req = ST.req;
+  const tok = S.tok;
+  const storyKey = mode === 'charas' ? (stageObj.id != null ? stageObj.id : stageObj.m_character_story_id) : stageObj.m_story_id;
+  const key = mode + ':' + storyKey + ':' + ST.idx;
   if (ST.audioKey !== key) {
     ST.audioKey = key;
     if (t.bgm && t.bgm.trim()) AUDIO.playBgm(t.bgm);
@@ -694,6 +945,39 @@ function renderVN() {
     if (ST.timer) { stopAuto(); return; }
     ST.timer = setInterval(() => { if (ST.idx >= last) { stopAuto(); return; } ST.idx++; renderVN(); }, 2800); auto.classList.add('on');
   } } });
+  let actionLabel = stageObj.cleared ? 'Cleared ✓' : 'Mark Cleared';
+  let onAction = async () => {
+    await rpc('battle/story', { m_stage_id: num(stageObj.m_stage_id) });
+    if (!alive(tok) || req !== ST.req) return;
+    stageObj.cleared = true;
+    toast('Story marked cleared', 'ok');
+    await loadPlayer();
+    if (!alive(tok) || req !== ST.req) return;
+    loadStoryList(); renderVN();
+  };
+  if (mode === 'charas') {
+    actionLabel = stageObj.read ? 'Read ✓' : 'Mark Read';
+    onAction = async () => {
+      await rpc('player/update_character_story', { m_character_story_id: num(stageObj.id != null ? stageObj.id : stageObj.m_character_story_id), no: stageObj.number });
+      if (!alive(tok) || req !== ST.req) return;
+      stageObj.read = true;
+      toast('Character story marked read', 'ok');
+      await loadPlayer();
+      if (!alive(tok) || req !== ST.req) return;
+      loadStoryList(); renderVN();
+    };
+  } else if (mode === 'memories') {
+    actionLabel = stageObj.read ? 'Read ✓' : 'Mark Read';
+    onAction = async () => {
+      await rpc('memory/read_story', { id: num(stageObj.t_memory_id || stageObj.m_memory_id), m_story_id: num(stageObj.m_story_id) });
+      if (!alive(tok) || req !== ST.req) return;
+      stageObj.read = true;
+      toast('Memory story marked read', 'ok');
+      await loadPlayer();
+      if (!alive(tok) || req !== ST.req) return;
+      loadStoryList(); renderVN();
+    };
+  }
   vn.append(stage,
     h('div', { class: 'dlg' }, speaker ? h('div', { class: 'plate', text: speaker.split('#NAME#').join(playerName()) }) : null, h('p', { text })),
     h('div', { class: 'vnctl' },
@@ -702,7 +986,7 @@ function renderVN() {
       auto, h('button', { class: 'btn', text: 'Skip »', on: { click: () => { stopAuto(); ST.idx = last; renderVN(); } } }),
       h('span', { class: 'dim', text: (ST.idx + 1) + ' / ' + ST.talks.length }),
       h('span', { style: { flex: '1' } }), h('span', { class: 'dim', text: ST.title }),
-      actBtn(stageObj.cleared ? 'Cleared ✓' : 'Mark Cleared', 'gold', async () => { await rpc('battle/story', { m_stage_id: num(stageObj.m_stage_id) }); stageObj.cleared = true; toast('Story marked cleared', 'ok'); await loadPlayer(); loadStoryList(); renderVN(); })));
+      actBtn(actionLabel, 'gold', onAction)));
   box.append(vn);
 }
 
@@ -1085,7 +1369,10 @@ function resetSave() {
     title: 'Reset Save', body: [h('p', { text: 'This permanently deletes ALL progress, characters and currency and restores a fresh save.' }), inp],
     buttons: [{ label: 'Cancel' }, { label: 'Reset Everything', cls: 'danger', action: async () => {
       if (inp.value.trim() !== 'RESET') { toast('Type RESET to confirm', 'err'); return false; }
-      await adminPost('/admin/reset', {}); RO.sel = null; RO.draft = null; BT.sel = null; ST.sel = null; SM.picked = {};
+      await adminPost('/admin/reset', {});
+      RO.sel = null; RO.draft = null; RO.progTab = 'train';
+      BT.sel = null; ST.sel = null; ST.mode = 'stages'; ST.offset = 0; ST.talks = []; ST.idx = 0; ST.title = ''; SM.picked = {};
+      S.presentsCount = 0; S.innocents = []; S.customizeCache = null; S.townSubtab = 'presents';
       await loadProfile(); await loadPlayer(); toast('Save reset', 'ok'); show('home');
     } }],
   });
@@ -1097,7 +1384,7 @@ async function settingsScreen(v, tok) {
 }
 
 /* ================= boot ================= */
-const SCREENS = { home: homeScreen, summon: summonScreen, roster: rosterScreen, story: storyScreen, battle: battleScreen, settings: settingsScreen };
+const SCREENS = { home: homeScreen, summon: summonScreen, roster: rosterScreen, town: townScreen, story: storyScreen, battle: battleScreen, settings: settingsScreen };
 
 async function main() {
   initAudio();

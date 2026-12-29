@@ -100,6 +100,19 @@ def handle_update_home_customize(ctx: AppContext, params: dict) -> dict:
         raise _bad("home_bg_image_id or home_bg_music_id is required")
     with ctx.save.tx() as (conn, delta):
         ctx.save.ensure_seeded(conn, delta, ctx.master)
+        custom_rows = {
+            r["id"]: r for r in ctx.master._query(
+                "SELECT id, custom_type, default_flg FROM m_homecustomize"
+            )
+        }
+        unlocked = {r[0] for r in conn.execute("SELECT m_home_customize_id FROM t_home_customize")}
+        for key, expected_type in (("home_bg_image_id", 1), ("home_bg_music_id", 2)):
+            cid = fields.get(key, 0)
+            if cid:
+                row = custom_rows.get(cid)
+                if not row or row["custom_type"] != expected_type or (
+                        row["default_flg"] != 1 and cid not in unlocked):
+                    raise _bad(f"{key} is locked or unknown")
         profile = ctx.save.update_profile(conn, delta, **fields)
     return {"t_profile": profile, "after_t_profile": profile}
 

@@ -47,34 +47,30 @@ class MasterData:
             raise ValueError("Unknown master table")
         return name
 
+    def _rows(self, name):
+        table = self._table(name).replace('"', '""')
+        cursor = self._conn.execute(f'SELECT * FROM "{table}"')
+        cursor.row_factory = None
+        names = tuple(col[0] for col in cursor.description)
+        for row in cursor:
+            yield dict(zip(names, row))
+
+    def _indexed(self, name):
+        return {r["id"]: r for r in self._rows(name)}
+
+    def _grouped(self, name, key="m_gacha_id", order=None):
+        groups = {}
+        for row in self._rows(name):
+            groups.setdefault(row[key], []).append(row)
+        if order:
+            sort_key = itemgetter(order, "id")
+            for group in groups.values():
+                group.sort(key=sort_key)
+        return groups
+
     def _load(self):
-        def rows(name):
-            table = self._table(name).replace('"', '""')
-            cursor = self._conn.execute(f'SELECT * FROM "{table}"')
-            cursor.row_factory = None
-            names = tuple(col[0] for col in cursor.description)
-            for row in cursor:
-                yield dict(zip(names, row))
+        rows, indexed, grouped = self._rows, self._indexed, self._grouped
 
-        def indexed(name):
-            return {r["id"]: r for r in rows(name)}
-
-        def grouped(name, key="m_gacha_id"):
-            groups = {}
-            for row in rows(name):
-                groups.setdefault(row[key], []).append(row)
-            return groups
-
-        self.gachas = indexed("m_gacha")
-        for g in self.gachas.values():
-            g["_prices"] = _numbers(g["prices"])
-            g["_gacha_nums"] = _numbers(g["gacha_nums"])
-            g["_fix_group_ids"] = _numbers(g["fix_m_gacha_group_ids"], skip_zero=True)
-            g["_count_bonus_intervals"] = _numbers(g["count_bonus_intervals"], skip_zero=True)
-            g["_count_bonus_group_ids"] = _numbers(g["count_bonus_m_gacha_group_ids"], skip_zero=True)
-        self.gacha_lots = grouped("m_gachalot")
-        self.gacha_groups = indexed("m_gachagroup")
-        self.gacha_selection_chars = grouped("m_gachaselectioncharacter")
         self.gacha_pickups = {}
         for r in rows("m_gachapickup"):
             self.gacha_pickups.setdefault(r["m_gacha_id"], set()).add(r["item_id"])
@@ -93,10 +89,8 @@ class MasterData:
         self.weapons = indexed("m_weapon")
         self.equipments = indexed("m_equipment")
         self.player_ranks = indexed("m_playerrank")
-        self.character_levels = list(rows("m_characterlevel"))
         self.sub_tutorial_ids = list(indexed("m_subtutorial")) if "m_subtutorial" in self.allowed_tables else []
 
-        self.areas = indexed("m_area")
         self.area_rewards = grouped("m_areareward", "m_area_id")
         self.episodes = indexed("m_episode")
         self.memories = indexed("m_memory")
@@ -109,7 +103,6 @@ class MasterData:
         self.award_ids = {r[0] for r in self._conn.execute("SELECT id FROM m_award")}
         self.innocents = indexed("m_innocent")
         self.innocent_effect_values = grouped("m_innocenteffectvalue", "effect_type")
-        self.character_levels_sorted = sorted(self.character_levels, key=itemgetter("need_exp", "lv"))
         self.player_ranks_sorted = sorted(self.player_ranks.values(), key=itemgetter("need_exp", "rank"))
         self._enemy_cache = {}
         self._enemy_lock = Lock()
@@ -117,16 +110,68 @@ class MasterData:
         self._query = lru_cache(maxsize=256)(self._query)
 
     @cached_property
+    def gachas(self):
+        gachas = self._indexed("m_gacha")
+        for g in gachas.values():
+            g["_prices"] = _numbers(g["prices"])
+            g["_gacha_nums"] = _numbers(g["gacha_nums"])
+            g["_fix_group_ids"] = _numbers(g["fix_m_gacha_group_ids"], skip_zero=True)
+            g["_count_bonus_intervals"] = _numbers(g["count_bonus_intervals"], skip_zero=True)
+            g["_count_bonus_group_ids"] = _numbers(g["count_bonus_m_gacha_group_ids"], skip_zero=True)
+        return gachas
+
+    @cached_property
+    def gacha_groups(self):
+        return self._indexed("m_gachagroup")
+
+    @cached_property
+    def gacha_lots(self):
+        return self._grouped("m_gachalot")
+
+    @cached_property
+    def gacha_selection_chars(self):
+        return self._grouped("m_gachaselectioncharacter")
+
+    @cached_property
+    def areas(self):
+        return self._indexed("m_area")
+
+    @cached_property
+    def character_levels(self):
+        return list(self._rows("m_characterlevel"))
+
+    @cached_property
+    def character_levels_sorted(self):
+        return sorted(self.character_levels, key=itemgetter("need_exp", "lv"))
+
+    @cached_property
     def gacha_group_items(self):
-        # Large Phase 1 index. Keep the same complete dictionary on first access.
-        groups = {}
-        cursor = self._conn.execute("SELECT * FROM m_gachagroupitem")
-        cursor.row_factory = None
-        names = tuple(col[0] for col in cursor.description)
-        for values in cursor:
-            row = dict(zip(names, values))
-            groups.setdefault(row["m_gacha_group_id"], []).append(row)
-        return groups
+        return self._grouped("m_gachagroupitem", "m_gacha_group_id")
+
+    @cached_property
+    def character_retrofits(self):
+        return self._grouped("m_characterretrofit", "m_character_id", "order_no")
+
+    @cached_property
+    def mana_ranks(self):
+        return {r["mana_rank"]: r for r in self._rows("m_manarank")}
+
+    @cached_property
+    def weapon_mastery_ranks(self):
+        return {(r["character_type"], r["rank"]): r for r in self._rows("m_weaponmasteryrank")}
+
+    @cached_property
+    def weapon_type_commands(self):
+        return self._grouped("m_weapontypecommand", "weapon_type", "weapon_mastery_lv")
+
+    @cached_property
+    def character_magic_commands(self):
+        return self._grouped("m_charactermagiccommand", "m_character_id", "weapon_mastery_lv")
+
+    @cached_property
+    def command_ids(self):
+        # Some type-1 retrofits point to commands absent from this master release.
+        return {r[0] for r in self._conn.execute("SELECT id FROM m_command")}
 
     def _query(self, sql, *args):
         return [dict(r) for r in self._conn.execute(sql, args)]

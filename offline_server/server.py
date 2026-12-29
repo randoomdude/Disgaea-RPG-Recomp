@@ -24,6 +24,8 @@ _STATIC = {"index.html": "text/html; charset=utf-8", "styles.css": "text/css; ch
            "battle_sim.js": "text/javascript; charset=utf-8",
            "battle_effects.js": "text/javascript; charset=utf-8",
            "battle_ai.js": "text/javascript; charset=utf-8",
+           "progression_ui.js": "text/javascript; charset=utf-8",
+           "town_ui.js": "text/javascript; charset=utf-8",
            "battle_ui.js": "text/javascript; charset=utf-8"}
 
 
