@@ -21,6 +21,8 @@ from types import SimpleNamespace
 import uuid
 import zlib
 
+from metadata31 import GAME, Metadata31, qualified
+
 
 def _definitions(module, *names, **dependencies):
     """Reuse selected pure definitions from trusted siblings with eager UnityPy imports.
@@ -42,9 +44,8 @@ def _definitions(module, *names, **dependencies):
     return SimpleNamespace(**{name: scope[name] for name in names})
 
 
-unity = _definitions('unity_code', 'GAME', 'qualified', 'Metadata31', struct=struct)
 metadata_extract = _definitions('metadata_extract', 'DEFAULT_DATA', 'SENSITIVE', 'Metadata',
-                                Path=Path, re=re, **vars(unity))
+                                Path=Path, re=re, GAME=GAME, qualified=qualified, Metadata31=Metadata31)
 battle_trace = _definitions('battle_trace', 'Unsupported', 'unpack', 'transitions',
                             'state_name', 'plan', 'execute', math=math)
 recover_media_and_ui = _definitions('recover_media_and_ui', 'publish_atomic_set', 'readonly',

@@ -17,6 +17,8 @@ import tempfile
 from types import SimpleNamespace
 import uuid
 
+from metadata31 import GAME, Metadata31, qualified
+
 
 def _definitions(module, *names, **dependencies):
     """Load pure sibling definitions without executing UnityPy imports."""
@@ -34,10 +36,9 @@ def _definitions(module, *names, **dependencies):
     return SimpleNamespace(**{name: scope[name] for name in names})
 
 
-unity = _definitions('unity_code', 'GAME', 'qualified', 'Metadata31', struct=struct)
 metadata_extract = _definitions(
     'metadata_extract', 'DEFAULT_DATA', 'EXCLUDED', 'SENSITIVE', 'compressed_uint', 'decode',
-    'Metadata', Path=Path, re=re, struct=struct, **vars(unity),
+    'Metadata', Path=Path, re=re, struct=struct, GAME=GAME, qualified=qualified, Metadata31=Metadata31,
 )
 compare = _definitions('compare_dmm', 'DEFAULT_CACHE', 'OUT', Path=Path)
 catalog_source = _definitions('snapshot', 'CATALOG')
