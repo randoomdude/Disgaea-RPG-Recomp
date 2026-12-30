@@ -459,7 +459,8 @@ class ProgressTests(unittest.TestCase):
                         FROM behaviours b LEFT JOIN scripts s ON 0;
                 """)
                 assets_db.executemany('INSERT INTO bundles VALUES(?, 0)',
-                                      [('sounds/bgm/b0',), *((f'b{i}',) for i in range(1, 57040))])
+                                      [('sounds/bgm/b0',), ('images/chara/1',),
+                                       *((f'b{i}',) for i in range(2, 57040))])
                 assets_db.commit()
             finally:
                 assets_db.close()
@@ -499,16 +500,80 @@ class ProgressTests(unittest.TestCase):
                          table_counts=dict(waveforms=1, crosswalk=1),
                          crosswalk=dict(total_rows=1, matched=1, missing=0),
                          usm=dict(chunk_count=1, size=32, aligned=1, status='ok'))
+            im_ok = dict(catalog='catalog', version='4.6.4', errors=[], anomalies=[],
+                         images_bundles=1, images_sprite_bundles=1, images_sprites=2,
+                         images_texture_bundles=1, images_textures=1, texture_parity_mismatches=0,
+                         images_monobehaviour_bundles=0, images_monobehaviours=0, images_game_scripts=0,
+                         manifest_bundles=57040, manifest_linked_bundles=1, manifest_entity_links=1,
+                         manifest_code_literal_bundles=0, manifest_categories={'images': 1, 'other': 57039})
+            bt_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4', errors=[],
+                         base_files_with_controllers=0, base_controllers=0, total_clips=0,
+                         total_events=0, non_empty_events=0, distinct_methods=0,
+                         file_direct_matched_calls=0, file_inherited_only_calls=0,
+                         file_matched_calls=0, global_csharp_matched_calls=0, unmatched_calls=0,
+                         traced_default_entries=0, traced_trigger_paths=0, dispatched_calls=0,
+                         unsupported_reasons={'zero-length clip': 1})
+            decl_sha = sha(b'declarations')
+            ac_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                         declarations_sha256=decl_sha, errors=[], api_types=2,
+                         api_fields_total=4, api_fields_direct=1, api_fields_inferred=2,
+                         api_fields_unresolved=1, api_fields_typed=3, player_state_types=1,
+                         player_state_fields_total=2, player_state_fields_direct=0,
+                         player_state_fields_inferred=1, player_state_fields_unresolved=1,
+                         player_state_fields_typed=1, request_types=1, response_types=1,
+                         connection_types=1, paired_stems=1, request_response_stems=1,
+                         total_endpoint_literals=4, gameplay_endpoints=3,
+                         linked_gameplay_endpoints=2, linked_dto_endpoints=1,
+                         linked_connection_endpoints=1, linked_controller_only_endpoints=0,
+                         literal_only_gameplay_endpoints=1, non_gameplay_literals=1,
+                         save_t_tables=1, delta_fields_total=2, delta_fields_mapped=1,
+                         delta_distinct_fields_total=2, delta_distinct_fields_mapped=1)
+            sm_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                         declarations_sha256=decl_sha, errors=[], sync_define_fields=2,
+                         sync_define_properties=2, sync_define_methods=2, sync_define_typed=2,
+                         sync_define_defaults_matched=2, sync_define_families=1,
+                         sync_define_runtime_known=0, sync_define_names_redacted=0,
+                         sync_define_families_with_redactions=0, populated_enums=2, enums_audited=1,
+                         master_tables_scanned=1, master_integer_columns_scanned=3,
+                         enum_column_matches=3, enum_unique_columns=2, enum_exact_subsets=1,
+                         enum_extra_db_code_matches=1, enum_disjoint_matches=1,
+                         relationships_total=1, unresolved_links_total=3,
+                         unresolved_resolved_alternate_table=2, unresolved_towerenemy_links=2,
+                         unresolved_orphan_links=1, unresolved_sentinel_links=0,
+                         gameplay_constants_audited=0)
+            uw_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4', errors=[],
+                         total_decoded_components=2, scene_decoded_components=0,
+                         prefab_decoded_components=1, base_decoded_components=1,
+                         persistent_event_calls=3, persistent_direct_calls=1,
+                         persistent_inherited_only_calls=1, persistent_resolved_calls=2,
+                         persistent_null_target_calls=1, persistent_unmatched_non_null_calls=0,
+                         persistent_edges_stored=2, persistent_edges_filtered=1,
+                         controller_graph_rows=1, controller_graph_filtered_rows=0,
+                         controller_graph_filtered_calls=0, distinct_source_classes=1,
+                         distinct_target_classes=1, total_anim_controllers=1, total_anim_events=0,
+                         anim_methods_filtered=0, gametext_setter_total=3,
+                         gametext_setters_stored=1, gametext_setters_filtered=2,
+                         gametext_setters_filtered_containers=1, gametext_setter_with_guid=1,
+                         gametext_setter_with_content=1, gametext_setter_gt_matches=0,
+                         scene_links_total=0, shared_classes_total=2, single_domain_classes=1,
+                         shared_classes_all_three=1, shared_classes_two_or_more=1)
             defaults = (
                 ('ui_trace_summary.json', ui_ok, 'UI trace catalog/metadata mismatch or errors'),
                 ('prefab_summary.json', prefab_ok, 'Prefab recovery catalog/metadata mismatch or errors'),
                 ('base_assets_summary.json', base_ok, 'Base assets catalog/metadata mismatch or errors'),
                 ('audio_video_summary.json', av_ok, 'Audio/video catalog mismatch or errors'),
+                ('images_manifest_summary.json', im_ok, 'Images/manifest catalog mismatch or errors'),
+                ('base_trace_summary.json', bt_ok, 'Base trace catalog/metadata mismatch or errors'),
+                ('api_catalog_summary.json', ac_ok, 'API catalog metadata/digest mismatch or errors'),
+                ('semantics_summary.json', sm_ok, 'Semantics metadata/digest mismatch or errors'),
+                ('ui_wiring_summary.json', uw_ok, 'UI wiring catalog/metadata mismatch or errors'),
             )
             with patch('recovery_progress.DEST', base), patch('recovery_progress.OUT', base), \
                     patch('recovery_progress.callback_map',
                           return_value=dict(direct_calls=0, inherited_calls=0, resolved_calls=0,
                                             null_target_calls=0)):
+                (base / 'battle_trace_summary.json').write_text(json.dumps(
+                    dict(catalog='catalog', counts=dict(events=0))))
                 for fn, good, _ in defaults:
                     (base / fn).write_text(json.dumps(good))
                 result = collect()
@@ -521,6 +586,19 @@ class ProgressTests(unittest.TestCase):
                 self.assertEqual(result['audio_video']['waveforms'], 1)
                 self.assertEqual(result['audio_video']['crosswalk_matched'], 1)
                 self.assertEqual(result['audio_video']['usm_status'], 'ok')
+                self.assertEqual(result['images_manifest']['images_sprites'], 2)
+                self.assertEqual(result['images_manifest']['manifest_bundles'], 57040)
+                self.assertEqual(result['images_manifest']['anomalies'], 0)
+                self.assertEqual(result['base_traces']['unsupported_attempts'], 1)
+                self.assertEqual(result['api_catalog']['api_fields_typed'], 3)
+                self.assertEqual(result['api_catalog']['linked_connection_endpoints'], 1)
+                self.assertEqual(result['api_catalog']['delta_distinct_fields_mapped'], 1)
+                self.assertEqual(result['semantics']['sync_define_runtime_known'], 0)
+                self.assertEqual(result['semantics']['enum_unique_columns'], 2)
+                self.assertEqual(result['ui_wiring']['total_decoded_components'], 2)
+                self.assertEqual(result['ui_wiring']['gametext_setters_filtered'], 2)
+                self.assertEqual(result['ui_wiring']['gametext_setters_filtered_containers'], 1)
+                self.assertEqual(result['ui_wiring']['single_domain_classes'], 1)
 
                 for name, good, regex in defaults:
                     bad_cases = [
@@ -573,6 +651,106 @@ class ProgressTests(unittest.TestCase):
                             {**good, 'table_counts': {}},
                             {**good, 'table_counts': {'waveforms': '1', 'crosswalk': 1}},
                             {**good, 'table_counts': {'waveforms': 1, 'crosswalk': 2}},
+                        ])
+                    if name == 'images_manifest_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'images_bundles': 2},
+                            {**good, 'manifest_bundles': 10},
+                            {**good, 'texture_parity_mismatches': 1},
+                            {**good, 'images_game_scripts': 1},
+                            {**good, 'manifest_linked_bundles': 57041},
+                            {**good, 'manifest_linked_bundles': 2, 'manifest_entity_links': 1},
+                            {**good, 'manifest_code_literal_bundles': 57041},
+                            {**good, 'images_sprite_bundles': 2},
+                            {**good, 'images_sprites': True},
+                            {**good, 'images_sprites': -1},
+                            {k: v for k, v in good.items() if k != 'manifest_categories'},
+                            {**good, 'manifest_categories': []},
+                            {**good, 'manifest_categories': {'images': 1}},
+                            {**good, 'manifest_categories': {'images': 0, 'other': 57040}},
+                            {**good, 'manifest_categories': {'images': True, 'other': 57039}},
+                            {**good, 'anomalies': 0},
+                        ])
+                    if name == 'base_trace_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'base_controllers': 1},
+                            {**good, 'base_controllers': True},
+                            {**good, 'base_files_with_controllers': 1},
+                            {**good, 'total_clips': 1},
+                            {**good, 'total_events': 1, 'non_empty_events': 1},
+                            {**good, 'total_events': 1, 'non_empty_events': 2},
+                            {**good, 'file_direct_matched_calls': 1, 'file_matched_calls': 0},
+                            {**good, 'non_empty_events': 0, 'global_csharp_matched_calls': 1},
+                            {**good, 'non_empty_events': 0, 'unmatched_calls': 1},
+                            {k: v for k, v in good.items() if k != 'unsupported_reasons'},
+                            {**good, 'unsupported_reasons': []},
+                            {**good, 'unsupported_reasons': {'x': True}},
+                            {**good, 'unsupported_reasons': {'x': -1}},
+                        ])
+                    if name == 'api_catalog_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'declarations_sha256': 'stale'},
+                            {**good, 'api_fields_typed': True},
+                            {**good, 'api_fields_direct': 2},
+                            {**good, 'api_fields_unresolved': 2},
+                            {**good, 'player_state_fields_direct': 1},
+                            {**good, 'player_state_fields_unresolved': 2},
+                            {**good, 'player_state_fields_typed': 3},
+                            {**good, 'request_response_stems': 2},
+                            {**good, 'request_types': 0},
+                            {**good, 'paired_stems': 4},
+                            {**good, 'gameplay_endpoints': 4},
+                            {**good, 'linked_gameplay_endpoints': 3},
+                            {**good, 'linked_connection_endpoints': 2},
+                            {**good, 'delta_fields_mapped': 3},
+                            {**good, 'delta_distinct_fields_total': 3},
+                            {**good, 'delta_distinct_fields_mapped': 2},
+                            {k: v for k, v in good.items() if k != 'save_t_tables'},
+                            {k: v for k, v in good.items() if k != 'player_state_fields_unresolved'},
+                        ])
+                    if name == 'semantics_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'declarations_sha256': 'stale'},
+                            {**good, 'sync_define_runtime_known': 1},
+                            {**good, 'sync_define_runtime_known': False},
+                            {**good, 'sync_define_typed': 3},
+                            {**good, 'sync_define_defaults_matched': 3},
+                            {**good, 'sync_define_names_redacted': 3},
+                            {**good, 'sync_define_families_with_redactions': 2},
+                            {**good, 'enums_audited': 3},
+                            {**good, 'enum_column_matches': 4},
+                            {**good, 'enum_unique_columns': 4},
+                            {**good, 'master_integer_columns_scanned': 1},
+                            {**good, 'unresolved_towerenemy_links': 3},
+                            {**good, 'unresolved_orphan_links': 2},
+                            {k: v for k, v in good.items() if k != 'gameplay_constants_audited'},
+                            {k: v for k, v in good.items() if k != 'sync_define_properties'},
+                        ])
+                    if name == 'ui_wiring_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'total_decoded_components': 3},
+                            {**good, 'scene_decoded_components': 1},
+                            {**good, 'prefab_decoded_components': 2},
+                            {**good, 'base_decoded_components': 2},
+                            {**good, 'scene_links_total': 1},
+                            {**good, 'persistent_direct_calls': 2},
+                            {**good, 'persistent_event_calls': 4},
+                            {**good, 'persistent_edges_filtered': 2},
+                            {**good, 'gametext_setters_filtered': 3},
+                            {**good, 'gametext_setters_filtered_containers': 3},
+                            {**good, 'gametext_setter_with_guid': 4},
+                            {**good, 'gametext_setter_with_content': 4},
+                            {**good, 'gametext_setter_gt_matches': 2},
+                            {**good, 'single_domain_classes': 2},
+                            {**good, 'shared_classes_all_three': 2},
+                            {**good, 'total_anim_controllers': True},
+                            {**good, 'total_anim_events': 1},
+                            {k: v for k, v in good.items() if k != 'anim_methods_filtered'},
                         ])
                     for idx, payload_bad in enumerate(bad_cases):
                         for fn, ok_obj, _ in defaults:
