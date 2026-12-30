@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import struct
 import tempfile
 
 from base_trace import (CATALOG_PATH, METADATA, OUT, VERSION, _definitions, compare,
@@ -23,6 +24,7 @@ from base_trace import (CATALOG_PATH, METADATA, OUT, VERSION, _definitions, comp
 
 # Reuse the same pure v31 reader, extraction rules and rollback implementation.
 extract = _definitions('metadata_extract', 'API_NS', 'normalize', 'category', 'catalogs',
+                       'compressed_uint', 'decode', struct=struct,
                        re=re, json=json, defaultdict=defaultdict, EXCLUDED=metadata_extract.EXCLUDED,
                        SENSITIVE=metadata_extract.SENSITIVE)
 publish_atomic_set = recover_media_and_ui.publish_atomic_set
@@ -209,7 +211,36 @@ def classify(literal):
     return 'debug' if root == 'debug' else 'gameplay'
 
 
+def expansion_matches(types):
+    """Index only exact top-level names in the new match families."""
+    full_stems, actions = defaultdict(lambda: defaultdict(list)), defaultdict(lambda: defaultdict(list))
+    full_roles = {'Request': 'request', 'Response': 'response', 'Cloverlab.ConnectionDatas': 'connection'}
+    for _, full, ns, *_ in types:
+        _, _, leaf = full.rpartition('.')
+        if '+' in leaf or any(c in full for c in '<>`') or excluded(full):
+            continue
+        stem = extract.normalize(leaf)
+        if ns in full_roles:
+            full_stems[stem][full_roles[ns]].append(full)
+        if ns in ('ConnectionData', 'Cloverlab.ConnectionDatas'):
+            actions[stem]['connection'].append(full)
+        for suffix, suffix_role in (('RequestData', 'request'), ('ResponseData', 'response'),
+                                    ('Request', 'request'), ('Response', 'response'),
+                                    ('Connection', 'connection')):
+            if not leaf.endswith(suffix) or len(leaf) == len(suffix):
+                continue
+            if suffix.endswith('Data') or (ns, suffix) in (
+                    ('Request', 'Request'), ('Request', 'Connection'), ('Response', 'Response')):
+                actions[extract.normalize(leaf.removesuffix(suffix))][suffix_role].append(full)
+    return full_stems, actions
+
+
 def endpoint_rows(literals, types, meta):
+    types = list(types)
+    full_stems, actions = expansion_matches(types)
+    gameplay = {literal for literal in literals if classify(literal) == 'gameplay'}
+    route_counts = Counter(map(extract.normalize, gameplay))
+    action_counts = Counter(extract.normalize(literal.partition('/')[2]) for literal in gameplay)
     matches = defaultdict(lambda: defaultdict(list))
     for _, full, ns, stem, role, *_ in types:
         if role not in ROLES or excluded(full):
@@ -235,7 +266,17 @@ def endpoint_rows(literals, types, meta):
         category = classify(literal)
         status, links = 'non_gameplay', {}
         if category == 'gameplay':
-            links = matches.get(extract.normalize(literal), {})
+            stem = extract.normalize(literal)
+            links = matches.get(stem, {})
+            if not any(links.get(k) for k in ROLES):
+                extra = full_stems.get(stem) if route_counts[stem] == 1 else None
+                action = literal.partition('/')[2]
+                normalized = extract.normalize(action)
+                if (not extra and len([part for part in action.split('_') if part]) >= 2
+                        and action_counts[normalized] == 1):
+                    extra = actions.get(normalized)
+                if extra:
+                    links = {**links, **extra}
             status = ('linked_dto' if any(links.get(k) for k in ROLES) else
                       'linked_connection' if links.get('connections') else
                       'linked_controller_only' if links.get('controllers') else 'literal_only')

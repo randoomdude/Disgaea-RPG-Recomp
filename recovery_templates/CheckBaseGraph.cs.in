@@ -1,0 +1,275 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Recovered.BaseGraph;
+
+internal static class CheckBaseGraph
+{
+    private static readonly Regex ExternalPath = new(
+        @"\A(?:Library/unity default resources|Resources/unity_builtin_extra|globalgamemanagers\.assets|resources\.assets|sharedassets(?:[0-9]|[1-6][0-9])\.assets)\z",
+        RegexOptions.CultureInvariant);
+
+    public static int Main(string[] args)
+    {
+        if (args.Length != 1)
+        {
+            Console.Error.WriteLine("Usage: BaseGraph <archive>");
+            return 2;
+        }
+
+        try
+        {
+            Verify(args[0]);
+            return 0;
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException or DecoderFallbackException)
+        {
+            Console.Error.WriteLine(error.Message);
+            return 1;
+        }
+    }
+
+    private static void Verify(string path)
+    {
+        byte[] raw = File.ReadAllBytes(path);
+        BaseArchive archive;
+        using (var input = new MemoryStream(raw, false))
+        using (var reader = new BinaryReader(input, BaseArchive.StrictUtf8))
+        {
+            archive = BaseArchive.Read(reader);
+            Require(input.Position == raw.Length, "Trailing archive bytes");
+        }
+
+        Require(archive.Files.Length is > 0 and <= 73, "Invalid base file count");
+        int gameObjects = 0, transforms = 0, rectTransforms = 0, roots = 0, maxDepth = 0;
+        int components = 0, monoBehaviours = 0, externals = 0;
+        for (int i = 0; i < archive.Files.Length; i++)
+        {
+            BaseFile file = archive.Files[i];
+            Require(file.Index == i, "Non-contiguous base file index");
+            Require(file.Path.Length != 0, "Empty base file path");
+            string expectedPath = i switch
+            {
+                0 => "globalgamemanagers.assets",
+                1 => "globalgamemanagers",
+                2 => "resources.assets",
+                _ => $"sharedassets{i - 3}.assets",
+            };
+            Require(file.Path == expectedPath || file.Path == $"<redacted:file_{i}>",
+                    "Invalid base file path or redaction marker");
+            var goMap = ReadGameObjects(file.GameObjects);
+            int fileRectTransforms = VerifyHierarchy(file, goMap);
+            monoBehaviours += VerifyComponents(file, goMap);
+            VerifyExternals(file.Externals);
+
+            gameObjects += goMap.Count;
+            transforms += file.Transforms.Length - fileRectTransforms;
+            rectTransforms += fileRectTransforms;
+            roots += file.Roots;
+            maxDepth = Math.Max(maxDepth, file.MaxDepth);
+            components += file.Components.Length;
+            externals += file.Externals.Length;
+        }
+
+        using var output = new MemoryStream(raw.Length);
+        using var writer = new BinaryWriter(output, BaseArchive.StrictUtf8, true);
+        archive.Write(writer);
+        writer.Flush();
+        Require(output.Length == raw.Length &&
+                raw.AsSpan().SequenceEqual(output.GetBuffer().AsSpan(0, (int)output.Length)),
+                "Archive binary round-trip mismatch");
+
+        Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, long>
+        {
+            ["files"] = archive.Files.Length,
+            ["game_objects"] = gameObjects,
+            ["transforms"] = transforms,
+            ["rect_transforms"] = rectTransforms,
+            ["roots"] = roots,
+            ["max_depth"] = maxDepth,
+            ["components"] = components,
+            ["monobehaviours"] = monoBehaviours,
+            ["externals"] = externals,
+            ["roundtrip_bytes"] = output.Length,
+        }));
+    }
+
+    private static Dictionary<long, GameObjectRecord> ReadGameObjects(GameObjectRecord[] gameObjects)
+    {
+        var result = new Dictionary<long, GameObjectRecord>(gameObjects.Length);
+        foreach (var go in gameObjects)
+        {
+            Require(go.PathId != 0 && result.TryAdd(go.PathId, go), "Invalid or duplicate GameObject ID");
+            Require(go.NameRedacted <= 1, "Invalid NameRedacted flag");
+            Require(go.IsActive <= 1, "Invalid IsActive flag");
+            Require((go.Name.Length == 0) == (go.NameRedacted == 1), "Inconsistent GameObject name redaction");
+        }
+        return result;
+    }
+
+    private static int VerifyHierarchy(BaseFile file, Dictionary<long, GameObjectRecord> gameObjects)
+    {
+        Require(file.Transforms.Length == gameObjects.Count, "GameObject and Transform counts differ");
+        var transforms = new Dictionary<long, TransformRecord>(file.Transforms.Length);
+        var pending = new Stack<(TransformRecord Node, int Depth)>();
+        int rectTransforms = 0;
+        foreach (var tr in file.Transforms)
+        {
+            Require(tr.PathId != 0 && !gameObjects.ContainsKey(tr.PathId) && transforms.TryAdd(tr.PathId, tr),
+                    "Invalid or duplicate Transform ID");
+            Require(tr.IsRect <= 1, "Invalid IsRect flag");
+            Require(gameObjects.TryGetValue(tr.GameObjectId, out var owner) && owner.TransformId == tr.PathId,
+                    "Transform owner backreference mismatch");
+            rectTransforms += tr.IsRect;
+            if (tr.ParentId == 0)
+            {
+                Require(tr.SiblingIndex == -1, "Invalid root sibling index");
+                pending.Push((tr, 0));
+            }
+        }
+        Require(pending.Count == file.Roots, "Root count mismatch");
+
+        var children = new Dictionary<long, byte>(transforms.Count);
+        foreach (var parent in file.Transforms)
+        {
+            for (int i = 0; i < parent.ChildIds.Length; i++)
+            {
+                long id = parent.ChildIds[i];
+                Require(children.TryAdd(id, 0), "Duplicate Transform child");
+                Require(transforms.TryGetValue(id, out var child) &&
+                        child.ParentId == parent.PathId && child.SiblingIndex == i,
+                        "Parent-child backreference mismatch");
+            }
+        }
+        Require(children.Count + pending.Count == transforms.Count, "Transform missing from parent child list");
+
+        var visited = new Dictionary<long, byte>(transforms.Count);
+        int maxDepth = 0;
+        while (pending.TryPop(out var entry))
+        {
+            Require(visited.TryAdd(entry.Node.PathId, 0), "Transform cycle");
+            Require(entry.Node.Depth == entry.Depth, "Transform depth mismatch");
+            maxDepth = Math.Max(maxDepth, entry.Depth);
+            foreach (long id in entry.Node.ChildIds)
+                pending.Push((transforms[id], entry.Depth + 1));
+        }
+        Require(visited.Count == transforms.Count, "Unreachable or cyclic Transform");
+        Require(maxDepth == file.MaxDepth, "Maximum depth mismatch");
+        return rectTransforms;
+    }
+
+    private static int VerifyComponents(BaseFile file, Dictionary<long, GameObjectRecord> gameObjects)
+    {
+        var components = new Dictionary<long, ComponentRecord>(file.Components.Length);
+        var transforms = new Dictionary<long, TransformRecord>(file.Transforms.Length);
+        foreach (var tr in file.Transforms)
+            transforms.Add(tr.PathId, tr);
+
+        int monoBehaviours = 0, attached = 0;
+        foreach (var component in file.Components)
+        {
+            Require(component.PathId != 0 && !gameObjects.ContainsKey(component.PathId) &&
+                    components.TryAdd(component.PathId, component), "Invalid or duplicate component ID");
+            Require(component.TypeName.Length != 0 && component.TypeName != "GameObject", "Invalid component type");
+            bool isMono = VerifyMonoBehaviour(component);
+            monoBehaviours += isMono ? 1 : 0;
+
+            bool isTransform = component.TypeName is "Transform" or "RectTransform";
+            bool hasTransform = transforms.TryGetValue(component.PathId, out var tr);
+            Require(isTransform == hasTransform, "Component and Transform table parity mismatch");
+            if (tr is not null)
+            {
+                Require(component.GameObjectId == tr.GameObjectId &&
+                        (component.TypeName == "RectTransform") == (tr.IsRect == 1),
+                        "Transform component owner or type mismatch");
+            }
+
+            if (component.GameObjectId == 0)
+            {
+                Require(isMono && component.CompOrder == -1, "Invalid ownerless component");
+                continue;
+            }
+            Require(gameObjects.TryGetValue(component.GameObjectId, out var owner) &&
+                    component.CompOrder >= 0 && component.CompOrder < owner.ComponentIds.Length &&
+                    owner.ComponentIds[component.CompOrder] == component.PathId,
+                    "Component owner or order backreference mismatch");
+            attached++;
+        }
+
+        int linked = 0;
+        foreach (var go in file.GameObjects)
+        {
+            int transformCount = 0, mbCount = 0;
+            for (int i = 0; i < go.ComponentIds.Length; i++)
+            {
+                if (!components.TryGetValue(go.ComponentIds[i], out var component) ||
+                    component.GameObjectId != go.PathId || component.CompOrder != i)
+                    throw new InvalidDataException("GameObject component backreference mismatch");
+                if (component.TypeName is "Transform" or "RectTransform")
+                {
+                    Require(component.PathId == go.TransformId, "GameObject Transform ID mismatch");
+                    transformCount++;
+                }
+                if (component.TypeName == "MonoBehaviour")
+                    mbCount++;
+                linked++;
+            }
+            Require(transformCount == 1, "GameObject must own exactly one Transform component");
+            Require(mbCount == go.MbCount, "GameObject MonoBehaviour count mismatch");
+        }
+        Require(linked == attached, "Component bijection mismatch");
+        return monoBehaviours;
+    }
+
+    private static bool VerifyMonoBehaviour(ComponentRecord component)
+    {
+        Require(component.MbAssemblyRedacted <= 1 && component.MbClassRedacted <= 1,
+                "Invalid MonoBehaviour redaction flag");
+        Require((component.MbAssemblyRedacted == 0 || component.MbAssembly.Length == 0) &&
+                (component.MbClassRedacted == 0 || component.MbClass.Length == 0),
+                "Redacted MonoBehaviour retains text");
+        bool hasAssembly = !string.IsNullOrWhiteSpace(component.MbAssembly) || component.MbAssemblyRedacted == 1;
+        bool hasClass = !string.IsNullOrWhiteSpace(component.MbClass) || component.MbClassRedacted == 1;
+        if (component.TypeName != "MonoBehaviour")
+        {
+            Require(component.MbStatus.Length == 0 && component.MbAssembly.Length == 0 &&
+                    component.MbClass.Length == 0 && !hasAssembly && !hasClass,
+                    "Non-MonoBehaviour has stray MonoBehaviour metadata");
+            return false;
+        }
+
+        Require(component.MbStatus is "decoded" or "header only" or "missing layout" or
+                    "unverified_layout" or "excluded", "Invalid MonoBehaviour status");
+        Require((hasAssembly || component.MbAssembly.Length == 0) && (hasClass || component.MbClass.Length == 0),
+                "Invalid MonoBehaviour script identity text");
+        bool validScript = component.MbStatus switch
+        {
+            "excluded" => !hasAssembly && !hasClass,
+            "unverified_layout" => hasAssembly == hasClass,
+            _ => hasAssembly && hasClass,
+        };
+        Require(validScript, "Invalid MonoBehaviour assembly or class for status");
+        return true;
+    }
+
+    private static void VerifyExternals(ExternalRecord[] externals)
+    {
+        for (int i = 0; i < externals.Length; i++)
+        {
+            int id = i + 1;
+            Require(externals[i].FileId == id, "Non-contiguous external file ID");
+            Require(ExternalPath.IsMatch(externals[i].Path) ||
+                    externals[i].Path == $"<redacted:external_{id}>", "Invalid external path or redaction marker");
+        }
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidDataException(message);
+    }
+}

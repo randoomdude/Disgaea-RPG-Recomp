@@ -1,4 +1,4 @@
-"""Check the published Pass 10 snapshot without requiring local game data."""
+"""Check the published Pass 11 snapshot without requiring local game data."""
 
 from pathlib import Path
 
@@ -15,35 +15,41 @@ def verify_docs(root):
         + 6.29 * (.75 - .6236)
         + 3.70 * (.35 - .20)
     )
-    previous = pass8 + (
+    pass9 = pass8 + (
         2 * (.97 - .95)
         + 2.5 * (.98 - .90)
         + 1.332 * (fields - fields_pass8)
         + 6.29 * (.85 - .75)
         + 3.70 * (.41 - .35)
     )
+    previous = pass9 + (
+        2.5 * (.99 - .98)
+        + 2.30 * (.97 - .95)
+        + 6.29 * (.90 - .85)
+        + 3.70 * (.45 - .41)
+    )
     gains = (
-        2.5 * (.99 - .98),
-        2.30 * (.97 - .95),
-        6.29 * (.90 - .85),
-        3.70 * (.45 - .41),
+        2.5 * (1.00 - .99),
+        5.75 * (.96 - .93),
+        2.30 * (.99 - .97),
+        6.29 * (.93 - .90),
     )
     categories = (
         5 + 3 + 2 * .97,
         6 + 6 + 6 * .78,
-        2 + 2.5 * .99 + 5.5 * .90 * scenes,
-        3.45 + 4.60 * .95 + 2.30 * .85 + 5.75 * .93 + 4.60 * .95 + 2.30 * .97,
-        6.66 * (.70 + .20 * fields) + 3.33 + 6.29 * .90 + 4.995 + 3.70 * .45,
+        2 + 2.5 * 1.00 + 5.5 * .90 * scenes,
+        3.45 + 4.60 * .95 + 2.30 * .85 + 5.75 * .96 + 4.60 * .95 + 2.30 * .99,
+        6.66 * (.70 + .20 * fields) + 3.33 + 6.29 * .93 + 4.995 + 3.70 * .45,
     )
     current = sum(categories)
-    native_prev = 5 * (.90 + .05 * baseline) + 5 * .95 + 12 * .20 + 8 * .45
+    native_prev = 5 * (.90 + .05 * baseline) + 5 * .95 + 12 * .40 + 5 * .30 + 8 * .50
     native_parts = (
         5 * (.90 + .05 * baseline),
         0.0,
         5 * .95,
-        12 * .40,
-        5 * .30,
-        8 * .50,
+        12 * .60,
+        5 * .55,
+        8 * .57,
         0.0,
     )
     native = sum(native_parts)
@@ -83,21 +89,28 @@ def verify_docs(root):
             raise SystemExit(f"{name} missing {missing}")
         if name == "RECOVERY.md":
             required = (
-                "5,259", "430", "1,469", "1,083 / 1,084", "99.91%",
-                "12,014,002", "2,866,855", "291,421,643", "708", "plain_hca", "10,416",
+                "(Decomp Expansion Pass 11)",
+                "[Pass 11 progress and recompilation audit](progress_and_recomp_audit.md)",
+                "14,430", "402,341", "47,147,252", "2,865", "19,472", "6,345", "4,059",
+                "90,477", "18,278", "8,764,500", "166 / 341", "1,425", "7,736", "6,350",
+                "1,386", "525", "103", "202",
             )
             missing_metrics = [value for value in required if value not in full_doc]
             if missing_metrics:
-                raise SystemExit(f"RECOVERY.md missing Pass 10 metrics {missing_metrics}")
+                raise SystemExit(f"RECOVERY.md missing Pass 11 metrics {missing_metrics}")
             forbidden = (
-                "| `SyncDefineData` fields typed (`0 / 1,084` runtime values known) | 1,070 / 1,084 | 98.71% |",
-                "`4,829` typed",
-                "`1,899` opaque",
+                "(Decomp Expansion Pass 10)",
+                "[Pass 10 progress and recompilation audit]",
+                "| Non-excluded gameplay endpoint literals linked deterministically | 147 / 341 | 43.11% |",
+                "| Compiled C# `Protocol.dll` DTO classes & JSON round-trip properties | 1,322 classes / 6,728 props (`5,259` typed incl. `430` `T[]`) | 100% |",
+                "| Pure C# CRIWARE runtime (`AudioVideoRuntime.dll`) parity on `StreamingAssets` | 15 ACF / 33 sheets / 708 `plain_hca` / 10,416 USM chunks | 100% |",
+                "`5,259` typed",
+                "`1,469` opaque",
             )
             stale = [value for value in forbidden if value in full_doc]
             if stale:
-                raise SystemExit(f"RECOVERY.md contains stale Pass 9 strings {stale}")
-    return f"Pass 9 {previous:.2f}% -> Pass 10 {current:.2f}% (+{sum(gains):.2f}) | C2 {native_prev:.2f}% -> {native:.2f}% (+{native_gain:.2f})"
+                raise SystemExit(f"RECOVERY.md contains stale Pass 10 strings {stale}")
+    return f"Pass 10 {previous:.2f}% -> Pass 11 {current:.2f}% (+{sum(gains):.2f}) | C2 {native_prev:.2f}% -> {native:.2f}% (+{native_gain:.2f})"
 
 
 def main(root=None):

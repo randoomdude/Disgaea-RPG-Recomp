@@ -20,6 +20,32 @@ import recover_api_catalog as api
 from test_ui_trace import metadata
 
 
+EXPANDED = {
+    'agenda/get_agenda_campaign': ('', 'Response.GetAgendaCampaignResponse', 'ConnectionData.GetAgendaCampaign'),
+    'agenda/get_boost_agenda': ('', 'Response.GetBoostAgendaResponse', 'ConnectionData.GetBoostAgenda'),
+    'battle/help_list': ('', 'Response.HelpListResponse', ''),
+    'event/exchange_surplus_point': ('', '', 'Request.ExchangeSurplusPointConnection'),
+    'event/index': ('Request.EventIndex', '', ''),
+    'hospital/receive_hospital': ('', '', 'Cloverlab.ConnectionDatas.ReceiveHospital'),
+    'inherit/exec_inherit': ('', '', 'Cloverlab.ConnectionDatas.ExecInherit'),
+    'player/change_chara_command': ('', '', 'Cloverlab.ConnectionDatas.ChangeCharaCommand'),
+    'player/change_chara_equipment': ('', 'ChangeCharaEquipmentResponseData',
+                                      'Cloverlab.ConnectionDatas.ChangeCharaEquipment'),
+    'player/change_free_points': ('', '', 'Cloverlab.ConnectionDatas.ChangeFreePoints'),
+    'player/tutorial_gacha_single': ('', '', 'Cloverlab.ConnectionDatas.TutorialGachaSingle'),
+    'player/update_command_new_off': ('', 'Response.UpdateCommandNewOffResponse',
+                                      'Cloverlab.ConnectionDatas.UpdateCommandNewOff'),
+    'player/update_comment': ('', '', 'Cloverlab.ConnectionDatas.UpdateComment'),
+    'player/update_home_customize': ('', '', 'Cloverlab.ConnectionDatas.UpdateHomeCustomize'),
+    'player/update_setting': ('', '', 'Cloverlab.ConnectionDatas.UpdateSetting'),
+    'player/update_verify_age': ('', '', 'Cloverlab.ConnectionDatas.UpdateVerifyAge'),
+    'system/version_update': ('', '', 'Cloverlab.ConnectionDatas.VersionUpdate'),
+    'travel/travel_start': ('Request.TravelStartRequest', 'Response.TravelStartResponse', ''),
+    'weapon_equipment/update_equipment_deck': ('Request.UpdateEquipmentDeckRequest',
+                                               'Response.UpdateEquipmentDeckResponse', ''),
+}
+
+
 def dto(idx, name, fields=(), bases=()):
     return dict(type_id=idx, full_name=name, inheritance=[name, *bases],
                 fields=[dict(name=n, type_name=t, declared_by=name) for n, t in fields])
@@ -120,6 +146,39 @@ class CatalogTests(unittest.TestCase):
         response, update = api.endpoint_rows(['foo/response', 'foo/update'], types, SimpleNamespace(game=[]))
         self.assertEqual(response[3:7], ('literal_only', '', '', ''))
         self.assertEqual(update[3:7], ('linked_dto', '', names[1], ''))
+
+    def test_exact_expansion_preserves_match_priority(self):
+        names = ['Request.EventIndex', 'Response.EventIndex', 'Cloverlab.ConnectionDatas.EventIndex',
+                 'Request.TravelStartRequest', 'Response.TravelStartResponse', 'ConnectionData.TravelStart',
+                 'TravelStartRequestData', 'TravelStartResponseData',
+                 'Request.UpdateNameRequest', 'Response.UpdateResponse', 'Request.StartRequest',
+                 'Response.Outer+TravelStartResponseData', 'Misc.EventIndex', 'Request.RefreshList',
+                 'UpdateRecordResponseData', 'A.RecordUpdateRecordResponseData']
+        literals = ['event/index', 'travel/travel_start', 'agenda/update_name', 'player/update_name',
+                    'questionnaire/update', 'battle/start', 'record/update_record', 'list/refresh_list']
+        types, _ = api.catalog_rows([dto(i, name) for i, name in enumerate(names)], {})
+        rows = {r[1]: r[3:7] for r in api.endpoint_rows(literals, types, SimpleNamespace(game=[]))}
+        self.assertEqual(rows['event/index'], ('linked_dto', *names[:3]))
+        self.assertEqual(rows['travel/travel_start'],
+                         ('linked_dto', 'Request.TravelStartRequest|TravelStartRequestData',
+                          'Response.TravelStartResponse|TravelStartResponseData', names[5]))
+        self.assertEqual(rows['record/update_record'], ('linked_dto', '', names[-1], ''))
+        self.assertEqual(rows['list/refresh_list'], ('literal_only', '', '', ''))
+        for literal in ('agenda/update_name', 'player/update_name', 'questionnaire/update', 'battle/start'):
+            self.assertEqual(rows[literal], ('literal_only', '', '', ''))
+
+    def test_action_uniqueness_counts_all_gameplay_routes(self):
+        names = ['Response.UpdateNameResponse', 'Response.PlayerUpdateNameResponse',
+                 'Response.HelpListResponse', 'Response.FindListResponse']
+        types, _ = api.catalog_rows([dto(i, name) for i, name in enumerate(names)], {})
+        literals = ['agenda/update_name', 'player/update_name', 'battle/help_list',
+                    'debug/help_list', 'area/find_list', 'battle/find-list']
+        rows = {r[1]: r[3:7] for r in api.endpoint_rows(literals, types, SimpleNamespace(game=[]))}
+        self.assertEqual(rows['player/update_name'], ('linked_dto', '', names[1], ''))
+        self.assertEqual(rows['agenda/update_name'], ('literal_only', '', '', ''))
+        self.assertEqual(rows['battle/help_list'], ('linked_dto', '', names[2], ''))
+        self.assertEqual(rows['area/find_list'], ('literal_only', '', '', ''))
+        self.assertEqual(rows['battle/find-list'], ('literal_only', '', '', ''))
 
     def test_classification_redaction_and_link_priority(self):
         names = ['BattleStartController', 'Request.PlayerSyncConnection', 'A.GameIndexApi',
@@ -400,7 +459,14 @@ class InstalledSnapshot(unittest.TestCase):
                 for role, idx in zip(api.ROLES, ids):
                     if idx is not None:
                         self.assertEqual(types[idx][1:], (ns, stem, role))
+            expanded = {}
             for _, literal, _, status, *links in db.execute('SELECT * FROM api_endpoints'):
+                if literal in EXPANDED:
+                    self.assertEqual(status, 'linked_dto')
+                    expanded[literal] = tuple(links[:3])
+                    for name in filter(None, links[:3]):
+                        self.assertIn(name, by_name)
+                    continue
                 if not status.startswith('linked_'):
                     continue
                 stem = re.sub('[^a-z0-9]', '', literal.lower())
@@ -420,6 +486,7 @@ class InstalledSnapshot(unittest.TestCase):
                         leaf = name.split('.')[-1].lower()
                         self.assertRegex(leaf, suffix)
                         self.assertEqual(stem, re.sub('[^a-z0-9]', '', re.sub(suffix, '', leaf)))
+            self.assertEqual(expanded, EXPANDED)
 
     def test_parity_and_raw_catalog_tamper(self):
         data, digests, pins = api.read_inputs()
@@ -464,8 +531,8 @@ class InstalledSnapshot(unittest.TestCase):
             self.assertEqual(len({r[2] for r in exact}), stats['delta_distinct_fields_mapped'])
             self.assertEqual(stats['delta_distinct_fields_normalized_mapped'], 60)
             self.assertEqual([stats[role + '_types'] for role in api.ROLES], [329, 492, 359])
-            self.assertEqual((stats['linked_gameplay_endpoints'], stats['gameplay_endpoints']), (147, 341))
-            self.assertEqual(stats['linked_dto_endpoints'], 147)
+            self.assertEqual((stats['linked_gameplay_endpoints'], stats['gameplay_endpoints']), (166, 341))
+            self.assertEqual(stats['linked_dto_endpoints'], 147 + len(EXPANDED))
             endpoints = list(db.execute('SELECT * FROM api_endpoints ORDER BY ordinal'))
             self.assertEqual(len(endpoints), 399)
             self.assertEqual(Counter(e[3] for e in endpoints), stats['link_statuses'])

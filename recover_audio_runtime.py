@@ -1,9 +1,10 @@
-"""Build and verify the standalone streaming CRI metadata readers."""
+"""Build and verify the standalone UnityFS and CRI metadata readers."""
 import ast
 from collections import Counter
 from contextlib import closing
 from hashlib import sha256
 import getpass
+import gzip
 import json
 import os
 from pathlib import Path
@@ -32,12 +33,13 @@ def _definitions(module, *names, **dependencies):
 
 filters = _definitions('metadata_extract', 'EXCLUDED', 'SENSITIVE', re=re)
 locations = _definitions('compare_dmm', 'DEFAULT_CACHE', 'OUT', Path=Path)
-catalog_def = _definitions('snapshot', 'CATALOG')
+catalog_def = _definitions('snapshot', 'CATALOG', 'catalog_from', gzip=gzip, json=json)
 publish_atomic_set = _definitions('recover_media_and_ui', 'publish_atomic_set',
                                   Path=Path, uuid=uuid).publish_atomic_set
 VERSION = '4.6.4'
 TEMPLATES = Path(__file__).resolve().parent / 'recovery_templates'
 STREAMING = Path.home() / 'DisgaeaRPG/DisgaeaRPG_Data/StreamingAssets'
+EXTRA_SENSITIVE = re.compile(r'key|sign|cert|license|crypt', re.I)
 PATH_PATTERN = re.compile(
     r'[a-z]:[/\\]|\\\\[^\\/\s]+|(?<![\w.])/(?:[^\s]|$)|'
     r'/(?:etc|home|users|usr|lib|bin|sbin|srv|var|tmp|opt|root|mnt|workspace|'
@@ -47,7 +49,8 @@ PATH_PATTERN = re.compile(
 def validate_text(value, usernames=None):
     if not isinstance(value, str):
         raise TypeError('Expected text')
-    if PATH_PATTERN.search(value) or filters.EXCLUDED.search(value) or filters.SENSITIVE.search(value):
+    if (PATH_PATTERN.search(value) or filters.EXCLUDED.search(value) or
+            filters.SENSITIVE.search(value) or EXTRA_SENSITIVE.search(value)):
         raise ValueError('Disallowed text')
     if usernames is None:
         try:
@@ -66,20 +69,31 @@ def validate_text(value, usernames=None):
 
 
 def validate_json(value, usernames=None):
-    if isinstance(value, dict):
-        for name, child in value.items():
-            if not isinstance(name, str):
-                raise TypeError('Expected JSON object name')
-            if name != 'dll_sha256':
-                validate_text(name, usernames)
-            validate_json(child, usernames)
-    elif isinstance(value, list):
-        for child in value:
-            validate_json(child, usernames)
-    elif isinstance(value, str):
-        validate_text(value, usernames)
-    elif value is not None and not isinstance(value, (int, float, bool)):
-        raise TypeError('Expected JSON value')
+    # Repeated fields and values share a validation result only within this document.
+    seen = set()
+
+    def check(text):
+        if text not in seen:
+            validate_text(text, usernames)
+            seen.add(text)
+
+    def visit(value):
+        if isinstance(value, dict):
+            for name, child in value.items():
+                if not isinstance(name, str):
+                    raise TypeError('Expected JSON object name')
+                if name != 'dll_sha256':
+                    check(name)
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+        elif isinstance(value, str):
+            check(value)
+        elif value is not None and not isinstance(value, (int, float, bool)):
+            raise TypeError('Expected JSON value')
+
+    visit(value)
 
 
 def read_pins(out=None, cache=None, metadata=None):
@@ -105,7 +119,214 @@ def read_pins(out=None, cache=None, metadata=None):
                 or db.execute('SELECT catalog, version FROM source').fetchall()
                 != [(pins['catalog'], VERSION)]):
             raise ValueError('Audio database pin or integrity mismatch')
+    pins['assets'] = _digest(out / 'recovery/assets.sqlite3')
     return pins
+
+
+UNITY_FS = r'''using System.Buffers.Binary;
+using System.Text;
+using static Recovered.AudioRuntime.Fields;
+
+namespace Recovered.AudioRuntime;
+
+public sealed record TextAsset(string Name, ReadOnlyMemory<byte> Script);
+
+public static class UnityFsReader
+{
+    const int Limit = 64 << 20;
+    static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+
+    ref struct Cursor
+    {
+        readonly ReadOnlySpan<byte> data;
+        public int Pos { get; private set; }
+        public int Remaining => data.Length - Pos;
+        public Cursor(ReadOnlySpan<byte> bytes) { data = bytes; Pos = 0; }
+        public ReadOnlySpan<byte> Take(int n)
+        {
+            Require(n >= 0 && n <= Remaining);
+            var result = data.Slice(Pos, n);
+            Pos += n;
+            return result;
+        }
+        public int Byte() => Take(1)[0];
+        public int Big() => BinaryPrimitives.ReadInt32BigEndian(Take(4));
+        public long Big64() => BinaryPrimitives.ReadInt64BigEndian(Take(8));
+        public int Little() => BinaryPrimitives.ReadInt32LittleEndian(Take(4));
+        public long Little64() => BinaryPrimitives.ReadInt64LittleEndian(Take(8));
+        public void Align(int n) => Take(-Pos & (n - 1));
+        public string CString()
+        {
+            int n = data[Pos..].IndexOf((byte)0);
+            Require(n >= 0 && n <= 4096);
+            return Utf8.GetString(Take(n + 1)[..n]);
+        }
+    }
+
+    static int Length(ref Cursor input, int part, int room)
+    {
+        int n = part;
+        Require(n <= room);
+        if (part == 15)
+        {
+            int extra;
+            do
+            {
+                extra = input.Byte();
+                Require(extra <= room - n);
+                n += extra;
+            } while (extra == 255);
+        }
+        return n;
+    }
+
+    public static void DecodeLz4(ReadOnlySpan<byte> src, Span<byte> dst)
+    {
+        var input = new Cursor(src);
+        int pos = 0;
+        while (true)
+        {
+            int control = input.Byte();
+            int n = Length(ref input, control >> 4, dst.Length - pos);
+            input.Take(n).CopyTo(dst[pos..]);
+            pos += n;
+            if (input.Remaining == 0)
+            {
+                Require(pos == dst.Length);
+                return;
+            }
+            int distance = BinaryPrimitives.ReadUInt16LittleEndian(input.Take(2));
+            Require(distance > 0 && distance <= pos);
+            n = 4 + Length(ref input, control & 15, dst.Length - pos - 4);
+            for (int i = 0; i < n; i++, pos++) dst[pos] = dst[pos - distance];
+        }
+    }
+
+    static void Decode(ReadOnlySpan<byte> src, Span<byte> dst, int flags)
+    {
+        int mode = flags & 63;
+        if (mode == 0)
+        {
+            Require(src.Length == dst.Length);
+            src.CopyTo(dst);
+        }
+        else
+        {
+            Require(mode is 2 or 3);
+            DecodeLz4(src, dst);
+        }
+    }
+
+    public static TextAsset Read(string path)
+    {
+        using var file = File.OpenRead(path);
+        Require(file.Length is > 0 and <= Limit);
+        using var reader = new BinaryReader(file);
+        var bytes = reader.ReadBytes((int)file.Length);
+        var h = new Cursor(bytes);
+        Require(h.CString() == "UnityFS" && h.Big() is 7 or 8);
+        h.CString();
+        h.CString();
+        Require(h.Big64() == bytes.Length);
+        int packed = h.Big(), raw = h.Big(), flags = h.Big();
+        h.Align(16);
+        Require((flags & ~0x2ff) == 0 && (flags & 64) != 0 &&
+            packed > 0 && packed <= h.Remaining && raw is > 0 and <= (4 << 20));
+        bool atEnd = (flags & 128) != 0;
+        var info = new byte[raw];
+        Decode(atEnd ? bytes.AsSpan(bytes.Length - packed) : h.Take(packed), info, flags);
+        if ((flags & 512) != 0) h.Align(16);
+        var blocks = new Cursor(info);
+        blocks.Take(16);
+        int count = blocks.Big();
+        Require(count > 0 && count <= blocks.Remaining / 10);
+        var sizes = new (int Raw, int Packed, int Mode)[count];
+        int total = 0, available = h.Remaining - (atEnd ? packed : 0);
+        for (int i = 0; i < count; i++)
+        {
+            int n = blocks.Big(), m = blocks.Big();
+            Require(n > 0 && n <= Limit - total && m > 0 && m <= available);
+            sizes[i] = (n, m, U16(blocks.Take(2), 0));
+            total += n;
+            available -= m;
+        }
+        Require(available == 0 && blocks.Big() == 1);
+        long start = blocks.Big64(), length = blocks.Big64();
+        Require(start >= 0 && length > 0 && length <= total && start <= total - length);
+        blocks.Take(4);
+        blocks.CString();
+        Require(blocks.Remaining == 0);
+        var data = new byte[total];
+        int pos = 0;
+        foreach (var b in sizes)
+        {
+            Decode(h.Take(b.Packed), data.AsSpan(pos, b.Raw), b.Mode);
+            pos += b.Raw;
+        }
+        return Serialized(data.AsMemory((int)start, (int)length));
+    }
+
+    static TextAsset Serialized(ReadOnlyMemory<byte> file)
+    {
+        var h = new Cursor(file.Span);
+        h.Take(8);
+        Require(h.Big() == 22);
+        h.Take(4);
+        Require(h.Byte() == 0);
+        h.Take(3);
+        int length = h.Big();
+        Require(h.Big64() == file.Length);
+        long offset = h.Big64();
+        h.Take(8);
+        Require(length > 0 && offset >= 48L + length && offset <= file.Length);
+        var meta = new Cursor(h.Take(length));
+        meta.CString();
+        meta.Take(4);
+        int tree = meta.Byte(), count = meta.Little();
+        Require(tree <= 1 && count > 0 && count <= meta.Remaining / 23);
+        var classes = new int[count];
+        for (int i = 0; i < count; i++)
+        {
+            classes[i] = meta.Little();
+            meta.Take(3);
+            if (classes[i] == 114) meta.Take(16);
+            meta.Take(16);
+            if (tree == 0) continue;
+            int nodes = meta.Little(), strings = meta.Little();
+            Require(nodes >= 0 && nodes <= meta.Remaining / 32);
+            meta.Take(nodes * 32);
+            meta.Take(strings);
+            int deps = meta.Little();
+            Require(deps >= 0 && deps <= meta.Remaining / 4);
+            meta.Take(deps * 4);
+        }
+        int objects = meta.Little();
+        Require(objects > 0 && objects <= meta.Remaining / 24);
+        TextAsset result = null;
+        for (int i = 0; i < objects; i++)
+        {
+            meta.Align(4);
+            meta.Little64();
+            long start = meta.Little64();
+            int size = meta.Little(), type = meta.Little();
+            Require(type >= 0 && type < count && start >= 0 && size >= 0 &&
+                    start <= file.Length - offset - size);
+            if (classes[type] == 142) continue;
+            Require(classes[type] == 49 && result == null);
+            var obj = file.Slice((int)(offset + start), size);
+            var text = new Cursor(obj.Span);
+            int nameSize = text.Little();
+            Require(nameSize is > 0 and <= 4096);
+            string name = Utf8.GetString(text.Take(nameSize));
+            text.Align(4);
+            int n = text.Little();
+            Require(n >= 0 && n <= text.Remaining && text.Remaining - n <= 3);
+            result = new(name, obj.Slice(text.Pos, n));
+        }
+        return result ?? throw new InvalidDataException("Missing TextAsset");
+    }
+}
+'''
 
 
 CRI_FORMATS = r'''using System.Buffers.Binary;
@@ -303,16 +524,36 @@ public sealed record HcaInfo(int Version, int Channels, int Rate, uint Frames, i
 
 public static class HcaHeaderReader
 {
+    static void VerifyCrc(ReadOnlySpan<byte> data)
+    {
+        int crc = 0;
+        foreach (byte value in data[..^2])
+        {
+            crc ^= value << 8;
+            for (int bit = 0; bit < 8; bit++)
+                crc = ((crc << 1) ^ ((crc & 0x8000) != 0 ? 0x8005 : 0)) & 65535;
+        }
+        if (crc != U16(data, data.Length - 2)) throw new InvalidDataException("Invalid HCA CRC");
+    }
+
+    public static void VerifyFrame(ReadOnlySpan<byte> data, int size)
+    {
+        Require(data.Length == size && size >= 4 && U16(data, 0) == 0xffff);
+        VerifyCrc(data);
+    }
+
     static uint Tag(ReadOnlySpan<byte> data, int p) => U32(data, p) & 0x7f7f7f7f;
 
     public static HcaInfo Read(ReadOnlySpan<byte> data, bool headerOnly = false)
     {
         Require(data.Length >= 24 && Tag(data, 0) == 0x48434100 && Tag(data, 8) == 0x666d7400);
-        int end = U16(data, 6), channels = data[12], rate = (int)(U32(data, 12) & 0xffffff);
+        int headerSize = U16(data, 6), channels = data[12], rate = (int)(U32(data, 12) & 0xffffff);
         uint frames = U32(data, 16);
         int delay = U16(data, 20), padding = U16(data, 22);
         long samples = frames * 1024L - delay - padding;
-        Require(end >= 36 && end <= data.Length && channels > 0 && rate > 0 && samples > 0);
+        Require(headerSize >= 36 && headerSize <= data.Length && channels > 0 && rate > 0 && samples > 0);
+        VerifyCrc(data[..headerSize]);
+        int end = headerSize - 2;
         long? start = null, stop = null;
         int frameSize = -1, ciph = 0;
         for (int p = 24; p + 4 <= end;)
@@ -346,7 +587,7 @@ public static class HcaHeaderReader
             }
             p += size;
         }
-        Require(frameSize >= 0 && (headerOnly || frames * (long)frameSize <= data.Length - end));
+        Require(frameSize >= 0 && (headerOnly || frames * (long)frameSize <= data.Length - headerSize));
         return new(U16(data, 4), channels, rate, frames, frameSize, samples, start, stop, ciph);
     }
 }
@@ -379,7 +620,9 @@ public sealed class AcbAwbReader
             Embedded = ReadArchive(embedded.Span);
         if (!awb.IsEmpty) External = ReadArchive(awb.Span);
         Require(Embedded != null || External != null);
-        var waves = new UtfTable(root.Blob("WaveformTable")).Rows;
+        var table = root.Blob("WaveformTable");
+        if (table.IsEmpty) return;
+        var waves = new UtfTable(table).Rows;
         WaveformCount = waves.Count;
         foreach (var row in waves)
         {
@@ -437,6 +680,117 @@ public sealed record Audio(long Codec, long Rate, long Channels, long Samples)
     public double Duration => Ratio(Samples, Rate);
 }
 
+public sealed class Vp9Reader
+{
+    public int Intra { get; private set; }
+    public int Inter { get; private set; }
+    public int Frames => Intra + Inter;
+    public int Width { get; private set; }
+    public int Height { get; private set; }
+    int refs;
+
+    ref struct Bits
+    {
+        readonly ReadOnlySpan<byte> data;
+        int pos;
+        public Bits(ReadOnlySpan<byte> src) { data = src; pos = 0; }
+        public int Read(int n)
+        {
+            int value = 0;
+            while (n-- > 0)
+            {
+                Require(pos / 8 < data.Length);
+                value = (value << 1) | ((data[pos / 8] >> (7 - pos % 8)) & 1);
+                pos++;
+            }
+            return value;
+        }
+    }
+
+    static void Color(ref Bits b, int profile)
+    {
+        if (profile >= 2) b.Read(1);
+        int space = b.Read(3);
+        Require(space != 6);
+        if (space == 7) Require((profile & 1) != 0 && b.Read(1) == 0);
+        else
+        {
+            b.Read(1);
+            if ((profile & 1) != 0) Require(b.Read(2) != 3 && b.Read(1) == 0);
+        }
+    }
+
+    void Dimensions(ref Bits b)
+    {
+        Require(b.Read(16) + 1 == Width && b.Read(16) + 1 == Height);
+    }
+
+    void Frame(ReadOnlySpan<byte> src)
+    {
+        var b = new Bits(src);
+        Require(b.Read(2) == 2);
+        int profile = b.Read(1) | (b.Read(1) << 1);
+        if (profile == 3) Require(b.Read(1) == 0);
+        if (b.Read(1) != 0)
+        {
+            Require((refs & (1 << b.Read(3))) != 0);
+            Inter++;
+            return;
+        }
+        bool inter = b.Read(1) != 0, show = b.Read(1) != 0, resilient = b.Read(1) != 0;
+        bool intraOnly = inter && !show && b.Read(1) != 0;
+        if (inter && !resilient) Require(b.Read(2) != 1);
+        int refresh = 255;
+        if (!inter || intraOnly)
+        {
+            Require(b.Read(24) == 0x498342);
+            if (!intraOnly || profile > 0) Color(ref b, profile);
+            if (intraOnly) refresh = b.Read(8);
+            Dimensions(ref b);
+        }
+        else
+        {
+            refresh = b.Read(8);
+            for (int i = 0; i < 3; i++)
+            {
+                Require((refs & (1 << b.Read(3))) != 0);
+                b.Read(1);
+            }
+            if (b.Read(1) == 0 && b.Read(1) == 0 && b.Read(1) == 0) Dimensions(ref b);
+        }
+        if (b.Read(1) != 0) { b.Read(16); b.Read(16); }
+        if (inter && !intraOnly)
+        {
+            b.Read(1);
+            if (b.Read(1) == 0) b.Read(2);
+        }
+        if (!resilient) b.Read(2);
+        b.Read(2);
+        refs |= refresh;
+        if (inter) Inter++; else Intra++;
+    }
+
+    public void ReadChunk(ReadOnlySpan<byte> data, Video video)
+    {
+        if (Frames == 0)
+        {
+            Require(data.Length >= 32 && U32(data, 0) == 0x444b4946 && U32(data, 4) == 0x00002000 &&
+                U32(data, 8) == 0x56503930 && U32(data, 28) == 0);
+            Width = BinaryPrimitives.ReadUInt16LittleEndian(data[12..]);
+            Height = BinaryPrimitives.ReadUInt16LittleEndian(data[14..]);
+            Require(Width == video.Width && Height == video.Height &&
+                BinaryPrimitives.ReadUInt32LittleEndian(data[16..]) == video.Numerator &&
+                BinaryPrimitives.ReadUInt32LittleEndian(data[20..]) == video.Denominator &&
+                BinaryPrimitives.ReadUInt32LittleEndian(data[24..]) == video.Frames);
+            data = data[32..];
+        }
+        Require(Frames < video.Frames && data.Length > 12 &&
+            BinaryPrimitives.ReadUInt32LittleEndian(data) == data.Length - 12 &&
+            BinaryPrimitives.ReadInt64LittleEndian(data[4..]) == Frames);
+        Frame(data[12..]);
+    }
+}
+
 public sealed class UsmReader
 {
     public List<UsmStream> Streams { get; } = new();
@@ -448,7 +802,8 @@ public sealed class UsmReader
     public long TotalBytes { get; private set; }
     public int Count { get; private set; }
     HcaInfo metadata;
-    long audioFrames, videoFrames;
+    public int AudioFrames { get; private set; }
+    public Vp9Reader Vp9 { get; } = new();
 
     static byte[] Read(BinaryReader reader, int n)
     {
@@ -493,31 +848,21 @@ public sealed class UsmReader
                 }
                 else
                 {
-                    Require(length == Hca.FrameSize && U16(Read(reader, 2), 0) == 0xffff);
-                    audioFrames++;
+                    Require(length == Hca.FrameSize);
+                    HcaHeaderReader.VerifyFrame(Read(reader, (int)length), Hca.FrameSize);
+                    AudioFrames++;
                 }
             }
             else if (kind == 0 && magic == "@SFV")
             {
-                Require(length > 0 && Picture != null);
-                if (videoFrames == 0)
-                {
-                    Require(length >= 32);
-                    var ivf = Read(reader, 32);
-                    Require(U32(ivf, 0) == 0x444b4946 && U32(ivf, 8) == 0x56503930 &&
-                        BinaryPrimitives.ReadUInt16LittleEndian(ivf.AsSpan(12)) == Picture.Width &&
-                        BinaryPrimitives.ReadUInt16LittleEndian(ivf.AsSpan(14)) == Picture.Height &&
-                        BinaryPrimitives.ReadUInt32LittleEndian(ivf.AsSpan(16)) == Picture.Numerator &&
-                        BinaryPrimitives.ReadUInt32LittleEndian(ivf.AsSpan(20)) == Picture.Denominator &&
-                        BinaryPrimitives.ReadUInt32LittleEndian(ivf.AsSpan(24)) == Picture.Frames);
-                }
-                videoFrames++;
+                Require(length is > 0 and <= (16 << 20) && Picture != null);
+                Vp9.ReadChunk(Read(reader, (int)length), Picture);
             }
             TotalBytes += total;
             input.Position = TotalBytes;
         }
         Require(Streams.Count > 0 && Picture != null && Sound != null && Hca != null &&
-            metadata == Hca && audioFrames == Hca.Frames && videoFrames == Picture.Frames &&
+            metadata == Hca && AudioFrames == Hca.Frames && Vp9.Frames == Picture.Frames &&
             Sound.Rate == Hca.Rate && Sound.Channels == Hca.Channels && Sound.Samples == Hca.Samples);
     }
 
@@ -558,7 +903,7 @@ public sealed class UsmReader
 
 
 PROJECT = 'AudioVideoRuntime'
-SOURCES = ('CriFormats.cs', 'CheckAudioRuntime.cs')
+SOURCES = ('CriFormats.cs', 'CheckAudioRuntime.cs', 'UnityFsReader.cs')
 ARTIFACTS = (*SOURCES, PROJECT + '.csproj', PROJECT + '.dll', PROJECT + '.runtimeconfig.json')
 DOTNET_ENV = {'DOTNET_CLI_TELEMETRY_OPTOUT': '1', 'DOTNET_NOLOGO': '1'}
 
@@ -567,6 +912,7 @@ def compile_runtime(stage):
     stage = stage.resolve()
     (stage / SOURCES[0]).write_text(CRI_FORMATS, encoding='utf-8', newline='\n')
     (stage / SOURCES[1]).write_bytes((TEMPLATES / 'CheckAudioRuntime.cs.in').read_bytes())
+    (stage / SOURCES[2]).write_text(UNITY_FS, encoding='utf-8', newline='\n')
     project = PROJECT + '.csproj'
     (stage / project).write_bytes((TEMPLATES / 'Recovery.csproj.in').read_bytes())
     for name in SOURCES:
@@ -576,20 +922,22 @@ def compile_runtime(stage):
                     '-p:UseAppHost=false', '-p:DebugType=None', '-p:Deterministic=true',
                     f'-p:PathMap={stage}=.'], cwd=stage, check=True,
                    env={**os.environ, **DOTNET_ENV})
-    for name in ARTIFACTS[3:]:
+    for name in ARTIFACTS[-2:]:
         (stage / 'bin/Release/net6.0' / name).replace(stage / name)
     validate_json(json.loads((stage / ARTIFACTS[-1]).read_bytes()))
     return stage / (PROJECT + '.dll')
 
 
-def run_runtime(dll, streaming, schemas=None):
+def run_runtime(dll, streaming, schemas=None, root=None, manifest=None):
     command = ['dotnet', str(dll), str(streaming)]
+    if manifest is not None:
+        command.extend([str(root), str(manifest)])
     if schemas is not None:
         command.append('--check-columns')
     proc = subprocess.run(command, input=json.dumps(schemas).encode(), capture_output=True,
                           env={**os.environ, **DOTNET_ENV})
     if proc.returncode:
-        raise ValueError('Compiled runtime rejected streaming input')
+        raise ValueError('Compiled runtime rejected audio input')
     report = json.loads(proc.stdout)
     validate_json(report)
     return report
@@ -636,6 +984,38 @@ def _manifest(db, streaming):
     return files, movie_digest
 
 
+def _bundle_manifest(db, recovery, cache):
+    catalog = catalog_def.catalog_from((cache / catalog_def.CATALOG).read_bytes())
+    query = "SELECT bundle, size, digest FROM bundles WHERE bundle LIKE 'sounds/%' ORDER BY bundle"
+    index_uri = (recovery / 'assets.sqlite3').resolve().as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(index_uri, uri=True)) as index:
+        _check(index.execute('SELECT catalog FROM source').fetchall() ==
+               db.execute('SELECT catalog FROM source').fetchall(), 'assets source')
+        bundles = index.execute(query).fetchall()
+    _check(bundles == db.execute('SELECT bundle,size,digest FROM bundles ORDER BY bundle').fetchall(),
+           'bundle pins')
+    _check([(name, size) for name, size, _ in bundles] ==
+           sorted((n, v['size']) for n, v in catalog.items() if n.startswith('sounds/')), 'catalog')
+    root = (cache / 'assetbundle').resolve()
+    for name, size, digest in bundles:
+        validate_text(name)
+        path = (root / name).resolve()
+        _check(not any(c in name for c in '\r\n\\:') and path.is_relative_to(root) and
+               path.stat().st_size == size and _digest(path) == digest, 'bundle contents')
+    return bundles
+
+
+def inspect_runtime(dll, streaming, cache, bundles, schemas):
+    with TemporaryDirectory() as tmp:
+        manifest = Path(tmp) / 'sounds.txt'
+        with manifest.open('x', encoding='utf-8', newline='\n') as stream:
+            stream.writelines(name + '\n' for name, _, _ in bundles)
+        try:
+            return run_runtime(dll, streaming, schemas, cache / 'assetbundle', manifest)
+        finally:
+            manifest.unlink()
+
+
 def _schemas(db):
     schemas = {}
     for name, columns in db.execute('SELECT table_name,columns_json FROM acf_metadata'):
@@ -645,8 +1025,8 @@ def _schemas(db):
     return schemas
 
 
-def _compare(db, table, records, condition=''):
-    cursor = db.execute(f'SELECT * FROM {table} {condition}')
+def _compare(db, table, records):
+    cursor = db.execute(f'SELECT * FROM {table}')
     fields = [c[0] for c in cursor.description]
     # A JSON integral duration can be written as 1 even when SQLite returns 1.0.
     names = set(fields)
@@ -659,12 +1039,12 @@ def _compare(db, table, records, condition=''):
 def verify_report(db, report, manifest):
     try:
         return _verify_rows(db, report, manifest)
-    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+    except (KeyError, IndexError, TypeError, AttributeError, StopIteration) as exc:
         raise ValueError('Malformed audio runtime report') from exc
 
 
 def _verify_rows(db, report, manifest):
-    files, movie_digest = manifest
+    files, movie_digest, bundles = manifest
     _check(report['files'] == [Path(name).name for name in files], 'streaming_files')
     _check(report['columns_match'] is True, 'acf_metadata')
     schemas = _schemas(db)
@@ -673,31 +1053,53 @@ def _verify_rows(db, report, manifest):
         dict(t, rel_path='sound.acf', columns_json=json.dumps(schemas.get(t['table_name']), separators=(',', ':')))
         for t in tables])
 
-    # Ordinals identify duplicate basenames without exporting relative paths.
-    ids = dict(db.execute("SELECT acb_path,sheet_id FROM sheets WHERE source_kind='streaming'"))
-    sheets, cues, waves = [], [], []
-    used = {'sound.acf'}
-    for original in report['sheets']:
-        sheet = original.copy()
-        i, j = sheet.pop('acb_index'), sheet.pop('awb_index')
-        _check(0 <= i < len(files) and -1 <= j < len(files) and files[i] in ids, 'sheets')
-        acb, awb = files[i], None if j == -1 else files[j]
-        sid = ids[acb]
-        used.add(acb)
-        if awb:
-            used.add(awb)
-        for pos, name in enumerate(sheet.pop('cues')):
-            cues.append(dict(sheet_id=sid, pos=pos, cue_name=name))
-        for item in sheet.pop('waveforms'):
-            row = dict(item, sheet_id=sid)
-            row['encrypted'] = row.pop('encType')
-            waves.append(row)
-        sheets.append(dict(sheet, sheet_id=sid, acb_path=acb, awb_path=awb))
-    _check(used == set(files), 'streaming_files')
-    _compare(db, 'sheets', sheets, "WHERE source_kind='streaming'")
-    condition = "WHERE sheet_id IN (SELECT sheet_id FROM sheets WHERE source_kind='streaming')"
-    _compare(db, 'cues', cues, condition)
-    _compare(db, 'waveforms', waves, condition)
+    _check(len(report['bundles']) == len(bundles), 'bundles')
+    _compare(db, 'bundles', [dict(record, bundle=name, digest=digest)
+                             for (name, _, digest), record in zip(bundles, report['bundles'])])
+
+    # Derive sheet ordinals from the same sorted stems used by the snapshot writer.
+    sheets, cues, waves, anomalies = [], [], [], []
+    counts = dict(acf_tables=len(tables) - 1,
+                  acf_rows=sum(t['row_count'] for t in tables if t['table_name'] != '__root__'),
+                  bundle_files=len(bundles))
+    for kind, paths, rows in [('bundle', [b[0] for b in bundles], report['bundle_rows']),
+                              ('streaming', files, report['sheets'])]:
+        used = ['sound.acf'] if kind == 'streaming' else []
+        start_cues, start_waves = len(cues), len(waves)
+        ordered = []
+        for original in rows:
+            sheet = original.copy()
+            i, j = sheet.pop('acb_index'), sheet.pop('awb_index')
+            _check(all(type(n) is int and -1 <= n < len(paths) for n in (i, j)) and
+                   max(i, j) >= 0 and sheet['source_kind'] == kind, 'sheets')
+            acb, awb = (paths[n] if n >= 0 else None for n in (i, j))
+            used.extend(p for p in (acb, awb) if p)
+            if not acb:
+                anomalies.append(dict(scope=kind, item=awb, kind='orphan_awb',
+                                      detail='AWB without matching ACB'))
+            stem = re.sub(r'[_.]a[wc]b(?:\.bytes)?$', '', acb or awb, flags=re.I)
+            ordered.append((stem, dict(sheet, acb_path=acb, awb_path=awb)))
+        _check(sorted(used) == paths, kind + ' files')
+        for _, sheet in sorted(ordered, key=lambda item: item[0]):
+            sid = len(sheets) + 1
+            for pos, name in enumerate(sheet.pop('cues')):
+                cues.append(dict(sheet_id=sid, pos=pos, cue_name=name))
+            for item in sheet.pop('waveforms'):
+                row = dict(item, sheet_id=sid)
+                row['encrypted'] = row.pop('encType')
+                waves.append(row)
+            sheets.append(dict(sheet, sheet_id=sid))
+        counts[kind + '_sheets'] = len(rows)
+        counts[kind + '_cues'] = len(cues) - start_cues
+        counts[kind + '_waveforms'] = len(waves) - start_waves
+        prefix = 'bundle_' if kind == 'bundle' else ''
+        counts[prefix + 'plain_hca'] = sum(w['ciph'] == 0 for w in waves[start_waves:])
+        counts[prefix + 'protected_hca'] = sum(w['ciph'] != 0 for w in waves[start_waves:])
+    _compare(db, 'sheets', sheets)
+    _compare(db, 'cues', cues)
+    _compare(db, 'waveforms', waves)
+    _compare(db, 'anomalies', anomalies)
+    _check([a['item'] for a in anomalies] == ['sounds/voice/battle/261/26_.awb'], 'anomalies')
 
     movie = dict(report['usm'], sha256=movie_digest)
     movie['hca_header_encrypted'] = movie.pop('encType')
@@ -707,19 +1109,31 @@ def _verify_rows(db, report, manifest):
                                  for i, s in enumerate(streams)])
     _compare(db, 'usm_chunks', [dict(c, rel_path=movie['rel_path']) for c in chunks])
     _check(report['video_format'] == 'VP9' and report['audio_format'] == 'HCA', 'usm_files')
-    counts = dict(acf_tables=len(tables) - 1,
-                  acf_rows=sum(t['row_count'] for t in tables if t['table_name'] != '__root__'),
-                  streaming_sheets=len(sheets), streaming_cues=len(cues), streaming_waveforms=len(waves),
-                  plain_hca=sum(w['ciph'] == 0 for w in waves),
-                  protected_hca=sum(w['ciph'] != 0 for w in waves))
-    _check(all(report[k] == n for k, n in counts.items()) and counts['protected_hca'] == 0, 'totals')
-    return dict(counts, usm_size=movie['size'], usm_chunks=movie['chunk_count'],
+    counts.update(bundle_anomalies=len(anomalies), hca_header_crc_ok=len(waves), hca_header_crc_bad=0,
+                  usm_hca_frames=next(c['chunk_count'] - 1 for c in chunks
+                                      if c['magic'] == '@SFA' and c['data_type'] == 0),
+                  usm_hca_frame_crc_bad=0, usm_vp9_errors=0,
+                  usm_vp9_frames=movie['video_total_frames'], usm_vp9_width=movie['video_width'],
+                  usm_vp9_height=movie['video_height'], usm_vp9_intra_frames=report['usm_vp9_intra_frames'],
+                  usm_vp9_inter_frames=report['usm_vp9_inter_frames'])
+    counts['usm_hca_frame_crc_ok'] = counts['usm_hca_frames']
+    _check(all(type(report[k]) is int and report[k] == n for k, n in counts.items()) and
+           counts['protected_hca'] == counts['bundle_protected_hca'] == movie['hca_header_ciph'] == 0 and
+           counts['usm_vp9_intra_frames'] + counts['usm_vp9_inter_frames'] == counts['usm_vp9_frames'] and
+           min(counts['usm_vp9_intra_frames'], counts['usm_vp9_inter_frames']) > 0, 'totals')
+    _check((len(bundles), len(sheets), len(cues), len(waves), counts['usm_hca_frames'],
+            counts['usm_vp9_frames'], counts['usm_vp9_width'], counts['usm_vp9_height'],
+            movie['framerate_n'], movie['framerate_d']) ==
+           (2865, 1471, 17673, 19472, 6345, 4059, 1600, 900, 30000, 1001), 'snapshot')
+    return dict(counts, total_sheets=len(sheets), total_cues=len(cues), total_waveforms=len(waves),
+                usm_size=movie['size'], usm_chunks=movie['chunk_count'],
                 usm_aligned=movie['aligned'], usm_streams=len(streams), usm_chunk_groups=len(chunks),
                 usm_hca_ciph=movie['hca_header_ciph'], parity_mismatches=0, errors=[])
 
 
 def build(out=None, cache=None, metadata=None, streaming=None):
     out = locations.OUT if out is None else Path(out)
+    cache = locations.DEFAULT_CACHE if cache is None else Path(cache)
     streaming = STREAMING if streaming is None else Path(streaming)
     recovery = out / 'recovery'
     target = recovery / 'audio_runtime'
@@ -729,10 +1143,11 @@ def build(out=None, cache=None, metadata=None, streaming=None):
     with closing(sqlite3.connect(':memory:')) as db, TemporaryDirectory(dir=recovery) as tmp:
         db.deserialize(data)
         db.execute('PRAGMA query_only=ON')
-        manifest = _manifest(db, streaming)
+        bundles = _bundle_manifest(db, recovery, cache)
+        manifest = (*_manifest(db, streaming), bundles)
         stage = Path(tmp).resolve()
         dll = compile_runtime(stage)
-        report = run_runtime(dll, streaming, _schemas(db))
+        report = inspect_runtime(dll, streaming, cache, bundles, _schemas(db))
         metrics = verify_report(db, report, manifest)
         summary = dict(metrics, version=VERSION, catalog=pins['catalog'], metadata=pins['metadata'],
                        dll_sha256=_digest(dll))
@@ -747,7 +1162,8 @@ def build(out=None, cache=None, metadata=None, streaming=None):
                 validate_json(json.loads(src.read_bytes()))
             if src.suffix == '.cs':
                 validate_text(src.read_text('utf-8'))
-        _check(_manifest(db, streaming) == manifest, 'streaming inputs')
+        _check(_bundle_manifest(db, recovery, cache) == bundles, 'bundle inputs')
+        _check(_manifest(db, streaming) == manifest[:2], 'streaming inputs')
         _check(read_pins(out, cache, metadata) == pins, 'input pins')
         target.mkdir(exist_ok=True)
         publish_atomic_set(pairs)
