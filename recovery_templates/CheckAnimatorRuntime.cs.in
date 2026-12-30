@@ -1,0 +1,374 @@
+using System.Text;
+using System.Text.Json;
+
+namespace Recovered.AnimatorRuntime;
+
+internal sealed class Archive
+{
+    readonly BinaryReader input;
+    readonly BinaryWriter output;
+
+    public Archive(BinaryReader input, BinaryWriter output)
+    {
+        this.input = input;
+        this.output = output;
+    }
+
+    int Count()
+    {
+        int n = input.ReadInt32();
+        if (n < 0 || n > 1000000 || n > input.BaseStream.Length - input.BaseStream.Position)
+            throw new InvalidDataException();
+        return n;
+    }
+
+    T[] Read<T>(Func<T> read)
+    {
+        var items = new T[Count()];
+        for (int i = 0; i < items.Length; i++) items[i] = read();
+        return items;
+    }
+
+    void Write<T>(T[] items, Action<T> write)
+    {
+        output.Write(items.Length);
+        foreach (var item in items) write(item);
+    }
+
+    Condition Condition() => new(input.ReadUInt32(), input.ReadUInt32());
+    Edge Edge() => new(input.ReadInt64(), input.ReadBoolean(), input.ReadBoolean(),
+                       input.ReadDouble(), input.ReadDouble(), input.ReadDouble(), Read(Condition));
+    Route Route() => new(input.ReadInt64(), Read(Condition));
+    Selector Selector() => new(input.ReadBoolean(), Read(Route));
+    Node Node() => new(input.ReadInt64(), input.ReadDouble(), Count());
+    State State() => new(input.ReadUInt32(), input.ReadDouble(), input.ReadDouble(),
+                         input.ReadUInt32(), input.ReadUInt32(), input.ReadUInt32(),
+                         Read(() => Read(Node)), Read(Edge));
+    Machine Machine() => new(input.ReadInt64(), Read(Selector), Read(Edge), Read(State));
+    Label Label() => new(input.ReadUInt32(), input.ReadString());
+    Parameter Parameter() => new(input.ReadUInt32(), input.ReadUInt32());
+    Reference Reference() => new(input.ReadInt32(), input.ReadInt64());
+    Controller Controller() => new(input.ReadInt64(), input.ReadString(), Count(), Read(Label),
+                                   Read(Parameter), Read(Reference), Read(Machine));
+    Cue Cue() => new(input.ReadInt32(), input.ReadDouble(), input.ReadString(), input.ReadInt32(),
+                     input.ReadDouble(), input.ReadString(), Reference(), input.ReadInt32());
+    Clip Clip() => new(input.ReadInt64(), input.ReadString(), input.ReadDouble(), input.ReadDouble(),
+                       input.ReadDouble(), input.ReadBoolean(), Read(Cue));
+
+    void Put(Condition c)
+    {
+        output.Write(c.Mode);
+        output.Write(c.Id);
+    }
+
+    void Put(Edge e)
+    {
+        output.Write(e.Destination);
+        output.Write(e.Timed);
+        output.Write(e.Fixed);
+        output.Write(e.ExitTime);
+        output.Write(e.Duration);
+        output.Write(e.Offset);
+        Write(e.Conditions, Put);
+    }
+
+    void Put(Selector s)
+    {
+        output.Write(s.Entry);
+        Write(s.Routes, route =>
+        {
+            output.Write(route.Destination);
+            Write(route.Conditions, Put);
+        });
+    }
+
+    void Put(State s)
+    {
+        output.Write(s.Name);
+        output.Write(s.Speed);
+        output.Write(s.Offset);
+        output.Write(s.TimeId);
+        output.Write(s.SpeedId);
+        output.Write(s.OffsetId);
+        Write(s.Trees, tree => Write(tree, node =>
+        {
+            output.Write(node.Clip);
+            output.Write(node.Offset);
+            output.Write(node.Children);
+        }));
+        Write(s.Exits, Put);
+    }
+
+    void Put(Reference r)
+    {
+        output.Write(r.File);
+        output.Write(r.Path);
+    }
+
+    void Put(Controller c)
+    {
+        output.Write(c.Id);
+        output.Write(c.Name);
+        output.Write(c.Layers);
+        Write(c.Labels, label => { output.Write(label.Id); output.Write(label.Text); });
+        Write(c.Parameters, p => { output.Write(p.Id); output.Write(p.Kind); });
+        Write(c.References, Put);
+        Write(c.Machines, m =>
+        {
+            output.Write(m.Default);
+            Write(m.Selectors, Put);
+            Write(m.Any, Put);
+            Write(m.States, Put);
+        });
+    }
+
+    void Put(Clip clip)
+    {
+        output.Write(clip.Id);
+        output.Write(clip.Name);
+        output.Write(clip.Fps);
+        output.Write(clip.Start);
+        output.Write(clip.Stop);
+        output.Write(clip.Loop);
+        Write(clip.Events, Put);
+    }
+
+    void Put(Cue cue)
+    {
+        output.Write(cue.Position);
+        output.Write(cue.Seconds);
+        output.Write(cue.Method);
+        output.Write(cue.Integer);
+        output.Write(cue.Real);
+        output.Write(cue.Text);
+        Put(cue.Target);
+        output.Write(cue.Options);
+    }
+
+    public void Header()
+    {
+        const int magic = 0x4d494e41;
+        if (input.ReadInt32() != magic || input.ReadByte() != 1) throw new InvalidDataException();
+        output.Write(magic);
+        output.Write((byte)1);
+    }
+
+    public void Process(Audit audit)
+    {
+        if (input.ReadByte() != (byte)audit.Area) throw new InvalidDataException();
+        output.Write((byte)audit.Area);
+        int count = Count();
+        output.Write(count);
+        var seen = new Dictionary<string, byte>();
+        for (int i = 0; i < count; i++)
+        {
+            var bundle = new Bundle(input.ReadString(), input.ReadBoolean(), Read(Controller), Read(Clip));
+            seen.Add(bundle.Name, 0);
+            output.Write(bundle.Name);
+            output.Write(bundle.Character);
+            Write(bundle.Controllers, Put);
+            Write(bundle.Clips, Put);
+            audit.Process(bundle);
+        }
+    }
+}
+
+internal sealed class Audit
+{
+    public Domain Area { get; }
+    public int Controllers, Clips, Events, Dispatched;
+    int bundles, containers, nonempty, edges, defaults, paths, automatic, conditional;
+    int characters, charactersRun, commands, commandsRun;
+    readonly Dictionary<string, byte> methods = new();
+    readonly Dictionary<string, int> skipped = new();
+    readonly Dictionary<string, int> callbacks = new();
+
+    public Audit(Domain area) => Area = area;
+
+    void Skip(string reason, int count = 1) => skipped[reason] = skipped.GetValueOrDefault(reason) + count;
+
+    void Dispatch(Call call)
+    {
+        if (Area == Domain.Battle)
+        {
+            string name = call.Data.Method;
+            callbacks[name] = callbacks.GetValueOrDefault(name) + 1;
+        }
+    }
+
+    void Attempt(Interpreter player, Dictionary<long, Clip> clips, string trigger)
+    {
+        bool battle = Area == Domain.Battle;
+        if (battle)
+        {
+            if (trigger == null) commands++;
+            else characters++;
+        }
+        try
+        {
+            var plan = player.Entry(trigger, true);
+            var pass = player.Execute(plan, clips, Dispatch);
+            if (battle ? !string.IsNullOrEmpty(plan.Waiting) : plan.Waiting != null)
+            {
+                var follow = player.Entry(trigger, true, plan.Waiting);
+                if (plan.Next != null || follow.Next == null || (battle && follow.Next.Length == 0))
+                    throw new InvalidDataException();
+                conditional++;
+            }
+            if (trigger == null) { defaults++; if (battle) commandsRun++; }
+            else { paths++; if (battle) charactersRun++; }
+            if (plan.Next != null) automatic++;
+            Dispatched += pass.Calls;
+        }
+        catch (Unsupported e) { Skip(e.Message); }
+    }
+
+    void Battle(Bundle bundle, Dictionary<long, Clip> clips)
+    {
+        if (bundle.Controllers.Length != 1)
+        {
+            Skip("multiple controllers");
+            return;
+        }
+        var c = bundle.Controllers[0];
+        var player = new Interpreter(Area, c);
+        if (!bundle.Character)
+        {
+            Attempt(player, clips, null);
+            return;
+        }
+        string[] triggers;
+        try { triggers = c.Machines[0].Any.Select(player.Trigger).ToArray(); }
+        catch (Unsupported e) { Skip(e.Message); return; }
+        foreach (string trigger in triggers) Attempt(player, clips, trigger);
+    }
+
+    void Entries(Controller c, Dictionary<long, Clip> clips)
+    {
+        int n = c.Machines.Sum(m => m.Any.Length);
+        edges += n;
+        var player = new Interpreter(Area, c);
+        Machine machine;
+        try { machine = player.Single(); }
+        catch (Unsupported e) { Skip(e.Message, 1 + n); return; }
+        Attempt(player, clips, null);
+        foreach (var edge in machine.Any)
+        {
+            if (edge.Conditions.Length == 0) { Skip("unconditional AnyState"); continue; }
+            try { Attempt(player, clips, player.Trigger(edge)); }
+            catch (Unsupported e) { Skip(e.Message); }
+        }
+    }
+
+    public void Process(Bundle bundle)
+    {
+        var clips = bundle.Clips.ToDictionary(c => c.Id);
+        if (clips.Count != 0) bundles++;
+        Clips += clips.Count;
+        foreach (var clip in bundle.Clips)
+        {
+            int previous = -1;
+            foreach (var cue in clip.Events)
+            {
+                if (cue.Position <= previous) throw new InvalidDataException();
+                previous = cue.Position;
+                Events++;
+                if (cue.Method.Length == 0) continue;
+                nonempty++;
+                methods[cue.Method] = 0;
+            }
+        }
+        if (bundle.Controllers.Length == 0) return;
+        containers++;
+        Controllers += bundle.Controllers.Length;
+        var seen = new Dictionary<long, byte>();
+        foreach (var c in bundle.Controllers) seen.Add(c.Id, 0);
+        if (Area == Domain.Battle) Battle(bundle, clips);
+        else foreach (var c in bundle.Controllers) Entries(c, clips);
+    }
+
+    public object Report()
+    {
+        if (Area == Domain.Battle)
+        {
+            if (callbacks.Values.Sum() != Dispatched) throw new InvalidDataException();
+            return new
+            {
+                bundles, bundles_with_controllers = containers, machines = Controllers,
+                clips = Clips, events = Events, character_attempts = characters,
+                character_executed = charactersRun, command_attempts = commands,
+                command_executed = commandsRun, automatic_exits = automatic,
+                conditional_exits = conditional, callbacks_dispatched = Dispatched, skipped, callbacks
+            };
+        }
+        int unsupported = skipped.Values.Sum();
+        if (defaults + paths + unsupported != Controllers + edges) throw new InvalidDataException();
+        return new
+        {
+            bundles = containers, controllers = Controllers, clips = Clips, events = Events,
+            non_empty_events = nonempty, distinct_methods = methods.Count, any_state_edges = edges,
+            traced_default_entries = defaults, traced_trigger_paths = paths, automatic_exits = automatic,
+            conditional_exits = conditional, dispatched_calls = Dispatched,
+            unsupported, unsupported_reasons = skipped
+        };
+    }
+}
+
+internal static class CheckAnimatorRuntime
+{
+    static int Differences(JsonElement actual, JsonElement expected)
+    {
+        if (actual.ValueKind != expected.ValueKind) return 1;
+        if (actual.ValueKind == JsonValueKind.Number)
+            return expected.TryGetInt64(out long n) && actual.GetInt64() == n ? 0 : 1;
+        if (actual.ValueKind != JsonValueKind.Object) throw new InvalidDataException();
+        int differences = 0;
+        foreach (var p in expected.EnumerateObject())
+            differences += actual.TryGetProperty(p.Name, out var value) ? Differences(value, p.Value) : 1;
+        foreach (var p in actual.EnumerateObject())
+            if (!expected.TryGetProperty(p.Name, out _)) differences++;
+        return differences;
+    }
+
+    static int Main(string[] args)
+    {
+        try
+        {
+            if (args.Length != 1 && !(args.Length == 2 && args[1] == "--verify")) return 2;
+            byte[] data = File.ReadAllBytes(args[0]);
+            using var source = new MemoryStream(data, false);
+            using var encoded = new MemoryStream(data.Length);
+            var utf8 = new UTF8Encoding(false, true);
+            using var reader = new BinaryReader(source, utf8);
+            using var writer = new BinaryWriter(encoded, utf8);
+            var archive = new Archive(reader, writer);
+            archive.Header();
+            var audits = Enum.GetValues<Domain>().Select(d => new Audit(d)).ToArray();
+            foreach (var audit in audits) archive.Process(audit);
+            writer.Flush();
+            if (source.Position != source.Length || !data.AsSpan().SequenceEqual(encoded.ToArray()))
+                throw new InvalidDataException();
+            var domains = new { battle = audits[0].Report(), ui = audits[1].Report(), @base = audits[2].Report() };
+            int differences = 0;
+            if (args.Length == 2)
+            {
+                using var expected = JsonDocument.Parse(Console.OpenStandardInput());
+                differences = Differences(JsonSerializer.SerializeToElement(domains), expected.RootElement);
+            }
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                domains.battle, domains.ui, domains.@base, roundtrip_bytes = encoded.Length,
+                total_controllers = audits.Sum(a => a.Controllers), total_clips = audits.Sum(a => a.Clips),
+                total_events = audits.Sum(a => a.Events), total_dispatched = audits.Sum(a => a.Dispatched),
+                parity_mismatches = differences,
+                errors = differences == 0 ? Array.Empty<string>() : new[] { "trace mismatch" }
+            }));
+            return differences == 0 ? 0 : 1;
+        }
+        catch (Exception)
+        {
+            Console.Error.WriteLine("Invalid animator archive or reference metrics");
+            return 2;
+        }
+    }
+}

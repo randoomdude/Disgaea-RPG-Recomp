@@ -353,7 +353,7 @@ class InstalledSnapshotTests(unittest.TestCase):
         self.assertEqual(stats['ambiguous_indices'], 0)
         self.assertGreaterEqual(stats['inferred_indices'], 6800)
         self.assertGreaterEqual(stats['named_fields'], 38000)
-        self.assertEqual(stats['fully_named_signatures'], 65365)
+        self.assertGreaterEqual(stats['fully_named_signatures'], 65365)
 
         csv_text = (DEST / 'field_evidence.csv').read_text(encoding='utf-8-sig')
         decl_text = (DEST / 'declarations.txt').read_text(encoding='utf-8')

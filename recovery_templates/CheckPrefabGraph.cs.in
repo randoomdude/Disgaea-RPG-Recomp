@@ -1,0 +1,371 @@
+using System;
+using System.IO;
+using System.Text;
+
+namespace Recovered.Prefabs;
+
+public static class PrefabArchive
+{
+    private const uint Marker = 0x46524750;
+    private const uint Version = 1;
+    public const int HeaderSize = 12;
+    public static readonly UTF8Encoding Utf8 = new(false, true);
+
+    public static int ReadHeader(BinaryReader reader)
+    {
+        if (reader.ReadUInt32() != Marker || reader.ReadUInt32() != Version)
+            throw new InvalidDataException("Invalid prefab archive header");
+        int count = reader.ReadInt32();
+        if (count < 0)
+            throw new InvalidDataException("Invalid bundle count");
+        return count;
+    }
+
+    public static void WriteHeader(BinaryWriter writer, int count)
+    {
+        writer.Write(Marker);
+        writer.Write(Version);
+        writer.Write(count);
+    }
+
+    internal static int ReadCount(BinaryReader reader, int minimumSize)
+    {
+        int count = reader.ReadInt32();
+        long remaining = reader.BaseStream.Length - reader.BaseStream.Position;
+        if (count < 0 || count > remaining / minimumSize)
+            throw new InvalidDataException("Invalid record length or count");
+        return count;
+    }
+
+    internal static string ReadText(BinaryReader reader) =>
+        Utf8.GetString(ReadBytes(reader, ReadCount(reader, 1)));
+
+    internal static void WriteText(BinaryWriter writer, string text)
+    {
+        byte[] bytes = Utf8.GetBytes(text);
+        writer.Write(bytes.Length);
+        writer.Write(bytes);
+    }
+
+    public static byte[] ReadBytes(BinaryReader reader, int length)
+    {
+        byte[] bytes = reader.ReadBytes(length);
+        if (bytes.Length != length)
+            throw new EndOfStreamException("Incomplete prefab archive record");
+        return bytes;
+    }
+}
+
+public sealed record PrefabBundleRecord(
+    int Index, byte BundleRedacted, string Path, GameObjectRecord[] GameObjects,
+    TransformRecord[] Transforms, MonoBehaviourLink[] MonoBehaviours)
+{
+    public static PrefabBundleRecord Read(BinaryReader reader)
+    {
+        int index = reader.ReadInt32();
+        byte redacted = reader.ReadByte();
+        string path = PrefabArchive.ReadText(reader);
+        var objects = new GameObjectRecord[PrefabArchive.ReadCount(reader, 38)];
+        for (int i = 0; i < objects.Length; i++)
+            objects[i] = GameObjectRecord.Read(reader);
+        var transforms = new TransformRecord[PrefabArchive.ReadCount(reader, 37)];
+        for (int i = 0; i < transforms.Length; i++)
+            transforms[i] = TransformRecord.Read(reader);
+        var links = new MonoBehaviourLink[PrefabArchive.ReadCount(reader, 21)];
+        for (int i = 0; i < links.Length; i++)
+            links[i] = MonoBehaviourLink.Read(reader);
+        return new PrefabBundleRecord(index, redacted, path, objects, transforms, links);
+    }
+
+    public void Write(BinaryWriter writer)
+    {
+        writer.Write(Index);
+        writer.Write(BundleRedacted);
+        PrefabArchive.WriteText(writer, Path);
+        writer.Write(GameObjects.Length);
+        foreach (var obj in GameObjects)
+            obj.Write(writer);
+        writer.Write(Transforms.Length);
+        foreach (var transform in Transforms)
+            transform.Write(writer);
+        writer.Write(MonoBehaviours.Length);
+        foreach (var link in MonoBehaviours)
+            link.Write(writer);
+    }
+}
+
+public readonly record struct GameObjectRecord(
+    long PathId, string Name, byte NameRedacted, int Layer, int Tag, byte IsActive,
+    long TransformId, int ComponentCount, int MbCount)
+{
+    internal static GameObjectRecord Read(BinaryReader reader) => new(
+        reader.ReadInt64(), PrefabArchive.ReadText(reader), reader.ReadByte(), reader.ReadInt32(),
+        reader.ReadInt32(), reader.ReadByte(), reader.ReadInt64(), reader.ReadInt32(), reader.ReadInt32());
+
+    internal void Write(BinaryWriter writer)
+    {
+        writer.Write(PathId);
+        PrefabArchive.WriteText(writer, Name);
+        writer.Write(NameRedacted);
+        writer.Write(Layer);
+        writer.Write(Tag);
+        writer.Write(IsActive);
+        writer.Write(TransformId);
+        writer.Write(ComponentCount);
+        writer.Write(MbCount);
+    }
+}
+
+public readonly record struct TransformRecord(
+    long PathId, long GameObjectId, byte IsRect, long ParentId, int SiblingIndex, int Depth, long[] ChildIds)
+{
+    internal static TransformRecord Read(BinaryReader reader)
+    {
+        long path = reader.ReadInt64();
+        long owner = reader.ReadInt64();
+        byte rect = reader.ReadByte();
+        long parent = reader.ReadInt64();
+        int sibling = reader.ReadInt32();
+        int depth = reader.ReadInt32();
+        var children = new long[PrefabArchive.ReadCount(reader, sizeof(long))];
+        for (int i = 0; i < children.Length; i++)
+            children[i] = reader.ReadInt64();
+        return new TransformRecord(path, owner, rect, parent, sibling, depth, children);
+    }
+
+    internal void Write(BinaryWriter writer)
+    {
+        writer.Write(PathId);
+        writer.Write(GameObjectId);
+        writer.Write(IsRect);
+        writer.Write(ParentId);
+        writer.Write(SiblingIndex);
+        writer.Write(Depth);
+        writer.Write(ChildIds.Length);
+        foreach (long child in ChildIds)
+            writer.Write(child);
+    }
+}
+
+public readonly record struct MonoBehaviourLink(long PathId, long GameObjectId, int CompOrder, byte IsTarget)
+{
+    internal static MonoBehaviourLink Read(BinaryReader reader) =>
+        new(reader.ReadInt64(), reader.ReadInt64(), reader.ReadInt32(), reader.ReadByte());
+
+    internal void Write(BinaryWriter writer)
+    {
+        writer.Write(PathId);
+        writer.Write(GameObjectId);
+        writer.Write(CompOrder);
+        writer.Write(IsTarget);
+    }
+}
+
+// CHECKER FILE
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Text.Json;
+
+namespace Recovered.Prefabs;
+
+internal static class CheckPrefabGraph
+{
+    private sealed class Totals
+    {
+        public long GameObjects;
+        public long Transforms;
+        public long RectTransforms;
+        public long Roots;
+        public int MaxDepth;
+        public long MonoBehaviours;
+        public long TargetMonoBehaviours;
+    }
+
+    public static int Main(string[] args)
+    {
+        if (args.Length != 5 || string.IsNullOrWhiteSpace(args[0]) ||
+            !ParseCount(args[1], out long bundles) || !ParseCount(args[2], out long gameObjects) ||
+            !ParseCount(args[3], out long roots) || !ParseCount(args[4], out long monoBehaviours))
+        {
+            Console.Error.WriteLine("Usage: PrefabGraph <bin> <bundles> <game_objects> <roots> <monobehaviours>");
+            return 2;
+        }
+
+        try
+        {
+            using var file = new FileStream(args[0], FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var input = new BinaryReader(file, PrefabArchive.Utf8, true);
+            byte[] header = PrefabArchive.ReadBytes(input, PrefabArchive.HeaderSize);
+            using var headerStream = new MemoryStream(header, false);
+            using var headerReader = new BinaryReader(headerStream, PrefabArchive.Utf8, true);
+            int count = PrefabArchive.ReadHeader(headerReader);
+            Require(count == bundles, "Bundle count differs from expected total");
+            long roundtripBytes = RoundTrip(header, writer => PrefabArchive.WriteHeader(writer, count));
+
+            var totals = new Totals();
+            for (int index = 0; index < count; index++)
+                roundtripBytes += CheckSlice(input, index, totals);
+
+            Require(file.Position == file.Length && roundtripBytes == file.Length, "Archive length mismatch");
+            Require(totals.GameObjects == gameObjects, "GameObject count differs from expected total");
+            Require(totals.Roots == roots, "Root count differs from expected total");
+            Require(totals.MonoBehaviours == monoBehaviours, "MonoBehaviour count differs from expected total");
+
+            Console.WriteLine(JsonSerializer.Serialize(new
+            {
+                bundles = count,
+                game_objects = totals.GameObjects,
+                transforms = totals.Transforms,
+                rect_transforms = totals.RectTransforms,
+                roots = totals.Roots,
+                max_depth = totals.MaxDepth,
+                monobehaviours = totals.MonoBehaviours,
+                target_monobehaviours = totals.TargetMonoBehaviours,
+                roundtrip_bytes = roundtripBytes,
+            }));
+            return 0;
+        }
+        catch (SystemException error)
+        {
+            Console.Error.WriteLine(error.Message);
+            return 1;
+        }
+    }
+
+    private static bool ParseCount(string text, out long count) =>
+        long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out count);
+
+    private static long CheckSlice(BinaryReader input, int index, Totals totals)
+    {
+        byte[] lengthBytes = PrefabArchive.ReadBytes(input, sizeof(int));
+        using var lengthStream = new MemoryStream(lengthBytes, false);
+        using var lengthReader = new BinaryReader(lengthStream);
+        int length = lengthReader.ReadInt32();
+        const int maximumSliceSize = 64 * 1024 * 1024;
+        Require(length >= 21 && length <= maximumSliceSize &&
+                length <= input.BaseStream.Length - input.BaseStream.Position, "Invalid bundle slice length");
+        byte[] raw = PrefabArchive.ReadBytes(input, length);
+        using var slice = new MemoryStream(raw, false);
+        using var reader = new BinaryReader(slice, PrefabArchive.Utf8, true);
+        var bundle = PrefabBundleRecord.Read(reader);
+        Require(slice.Position == slice.Length, "Trailing bytes in bundle slice");
+        CheckBundle(bundle, index, totals);
+        return RoundTrip(lengthBytes, writer => writer.Write(raw.Length)) + RoundTrip(raw, bundle.Write);
+    }
+
+    private static long RoundTrip(byte[] raw, Action<BinaryWriter> write)
+    {
+        using var encoded = new MemoryStream(raw.Length);
+        using var writer = new BinaryWriter(encoded, PrefabArchive.Utf8, true);
+        write(writer);
+        writer.Flush();
+        Require(encoded.Length == raw.Length &&
+                raw.AsSpan().SequenceEqual(encoded.GetBuffer().AsSpan(0, raw.Length)), "Round-trip bytes differ");
+        return encoded.Length;
+    }
+
+    private static void CheckBundle(PrefabBundleRecord bundle, int index, Totals totals)
+    {
+        Require(bundle.Index == index, "Noncontiguous bundle index");
+        Require(bundle.Path.Length > 0 && bundle.BundleRedacted <= 1, "Invalid bundle path or flag");
+        bool hasMarker = bundle.Path.StartsWith("<redacted:", StringComparison.Ordinal);
+        Require(bundle.BundleRedacted == 1
+            ? bundle.Path == $"<redacted:prefab_{index.ToString(CultureInfo.InvariantCulture)}>"
+            : !hasMarker, "Malformed redacted bundle path");
+        Require(bundle.GameObjects.Length == bundle.Transforms.Length, "GameObject and Transform counts differ");
+
+        var objects = new Dictionary<long, GameObjectRecord>(bundle.GameObjects.Length);
+        foreach (var obj in bundle.GameObjects)
+        {
+            Require(obj.PathId != 0 && objects.TryAdd(obj.PathId, obj), "Duplicate or null GameObject");
+            Require(obj.NameRedacted <= 1 && obj.IsActive <= 1 &&
+                    (obj.NameRedacted == 0 || obj.Name.Length == 0), "Invalid GameObject flag or name");
+            Require(obj.ComponentCount > 0 && obj.MbCount >= 0 && obj.MbCount < obj.ComponentCount,
+                "Invalid GameObject component count");
+        }
+
+        var transforms = new Dictionary<long, TransformRecord>(bundle.Transforms.Length);
+        var roots = new Stack<(TransformRecord Node, int Depth)>();
+        foreach (var transform in bundle.Transforms)
+        {
+            Require(transform.PathId != 0 && !objects.ContainsKey(transform.PathId) &&
+                    transforms.TryAdd(transform.PathId, transform), "Duplicate or null Transform");
+            Require(transform.IsRect <= 1, "Invalid Transform flag");
+            Require(objects.TryGetValue(transform.GameObjectId, out var obj) && obj.TransformId == transform.PathId,
+                "GameObject and Transform links differ");
+            if (transform.ParentId == 0)
+            {
+                Require(transform.SiblingIndex == -1, "Invalid root sibling index");
+                roots.Push((transform, 0));
+            }
+            totals.RectTransforms += transform.IsRect;
+            totals.Transforms += 1 - transform.IsRect;
+        }
+        foreach (var transform in bundle.Transforms)
+        {
+            if (transform.ParentId != 0)
+            {
+                Require(transforms.TryGetValue(transform.ParentId, out var parent) &&
+                        transform.SiblingIndex >= 0 && transform.SiblingIndex < parent.ChildIds.Length &&
+                        parent.ChildIds[transform.SiblingIndex] == transform.PathId, "Invalid parent or sibling link");
+            }
+            for (int position = 0; position < transform.ChildIds.Length; position++)
+            {
+                Require(transforms.TryGetValue(transform.ChildIds[position], out var child) &&
+                        child.ParentId == transform.PathId && child.SiblingIndex == position, "Invalid child link");
+            }
+        }
+
+        totals.Roots += roots.Count;
+        var visited = new Dictionary<long, byte>(bundle.Transforms.Length);
+        while (roots.TryPop(out var current))
+        {
+            Require(visited.TryAdd(current.Node.PathId, 0), "Transform cycle");
+            Require(current.Node.Depth == current.Depth, "Transform depth differs from hierarchy");
+            totals.MaxDepth = Math.Max(totals.MaxDepth, current.Depth);
+            foreach (long id in current.Node.ChildIds)
+                roots.Push((transforms[id], current.Depth + 1));
+        }
+        Require(visited.Count == transforms.Count, "Transform cycle");
+        CheckMonoBehaviours(bundle, objects, transforms, totals);
+        totals.GameObjects += bundle.GameObjects.Length;
+    }
+
+    private static void CheckMonoBehaviours(
+        PrefabBundleRecord bundle, Dictionary<long, GameObjectRecord> objects,
+        Dictionary<long, TransformRecord> transforms, Totals totals)
+    {
+        var links = new Dictionary<long, byte>(bundle.MonoBehaviours.Length);
+        var orders = new Dictionary<(long, int), byte>();
+        var ownerCounts = new Dictionary<long, int>();
+        foreach (var link in bundle.MonoBehaviours)
+        {
+            Require(link.PathId != 0 && !objects.ContainsKey(link.PathId) && !transforms.ContainsKey(link.PathId) &&
+                    links.TryAdd(link.PathId, 0), "Duplicate or null MonoBehaviour");
+            Require(link.IsTarget <= 1, "Invalid target flag");
+            if (link.GameObjectId == 0)
+            {
+                Require(link.CompOrder == -1, "Invalid standalone MonoBehaviour order");
+            }
+            else
+            {
+                Require(objects.TryGetValue(link.GameObjectId, out var obj) &&
+                        link.CompOrder >= 0 && link.CompOrder < obj.ComponentCount &&
+                        orders.TryAdd((link.GameObjectId, link.CompOrder), 0), "Invalid MonoBehaviour owner or order");
+                ownerCounts[link.GameObjectId] = ownerCounts.GetValueOrDefault(link.GameObjectId) + 1;
+            }
+            totals.TargetMonoBehaviours += link.IsTarget;
+        }
+        foreach (var obj in bundle.GameObjects)
+            Require(ownerCounts.GetValueOrDefault(obj.PathId) == obj.MbCount, "MonoBehaviour link count differs");
+        totals.MonoBehaviours += bundle.MonoBehaviours.Length;
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidDataException(message);
+    }
+}

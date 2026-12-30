@@ -1,0 +1,21 @@
+using System.Text.Json;
+
+internal static class Entry
+{
+    private static int Main(string[] args)
+    {
+        if (args.Length != 1)
+            return 2;
+        try
+        {
+            var report = MasterRuntime.Verify(args[0]);
+            Console.WriteLine(JsonSerializer.Serialize(report));
+            return (int)report["parity_mismatches"] == 0 ? 0 : 1;
+        }
+        catch (Exception problem) when (problem is IOException or InvalidDataException or ArgumentException)
+        {
+            Console.WriteLine("{\"errors\":[\"invalid archive\"]}");
+            return 2;
+        }
+    }
+}
