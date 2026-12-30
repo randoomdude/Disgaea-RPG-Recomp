@@ -2,8 +2,10 @@
 import gzip
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import struct
 import subprocess
@@ -107,18 +109,27 @@ def ivf_frame(data, timestamp):
     return struct.pack('<IQ', len(data), timestamp) + data
 
 
-def hca(ciph=0, masked=False, dec=False):
+def frame(bits='000000', noise=0, boundary=0):
+    bits = bits.ljust(16, '0')
+    bits += '0' * (-len(bits) % 8)
+    return with_crc(struct.pack('>HH', 65535, noise << 7 | boundary) +
+                    int(bits, 2).to_bytes(len(bits) // 8, 'big'))
+
+
+def hca(ciph=0, masked=False, dec=False, *, size=8, channels=2, bands=(1, 1, 0, 0),
+        extra=b'', frames=1, limits=(1, 15)):
     def tag(name):
         return bytes(b | (128 if masked else 0) for b in name)
-    desc = tag(b'dec\0' if dec else b'comp') + struct.pack('>H', 4) + bytes(6 if dec else 10)
-    body = (tag(b'fmt\0') + struct.pack('>IIHH', 2 << 24 | 48000, 1, 10, 14) + desc +
+    desc = tag(b'dec\0' if dec else b'comp') + struct.pack('>HBB', size, *limits)
+    desc += bytes((0, 0, 16, 0) if dec else (1, 0, *bands, 0, 0))
+    body = (tag(b'fmt\0') + struct.pack('>IIHH', channels << 24 | 48000, frames, 10, 14) + desc +
             tag(b'loop') + struct.pack('>IIHH', 0, 0, 20, 24) +
-            tag(b'ciph') + struct.pack('>H', ciph) + bytes(2))
+            tag(b'ciph') + struct.pack('>H', ciph) + extra + bytes(2))
     return with_crc(tag(b'HCA\0') + struct.pack('>HH', 512, 8 + len(body)) + body[:-2])
 
 
 def afs2(width=2, ciph=0, dec=False):
-    data = hca(ciph, True, dec) + with_crc(b'\xff\xff')
+    data = hca(ciph, True, dec) + frame()
     directory = (struct.pack('<4sBBHIHHH', b'AFS2', 2, width, 2, 1, 32, 0, 7) +
                  (18 + width * 2).to_bytes(width, 'little') + (32 + len(data)).to_bytes(width, 'little'))
     return directory.ljust(32, b'\0') + data
@@ -144,7 +155,7 @@ def usm(filename=r'C:\temp\build\clip.ivf', ciph=0, intra=None, inter=None, time
             chunk(b'@SFA', 1, audio) + chunk(b'@SFA', 3, utf([('hca_header', 0x5b, hca())])) +
             chunk(b'@SFV', 0, ivf + ivf_frame(intra, 0)) +
             chunk(b'@SFV', 0, ivf_frame(inter, timestamp)) + chunk(b'@SFA', 0, hca(ciph)) +
-            chunk(b'@SFA', 0, with_crc(b'\xff\xff')))
+            chunk(b'@SFA', 0, frame()))
 
 
 def fixture(root, embedded=False, ciph=0):
@@ -195,6 +206,13 @@ class AudioFoundationsTests(unittest.TestCase):
         runtime.validate_text('table', usernames={'ab'})
         with self.assertRaises(ValueError):
             runtime.validate_text('xReiwaY', usernames={'Reiwa'})
+
+    def test_dll_username_scan(self):
+        for encoding in ('utf-8', 'utf-16le'):
+            for value in ('xALICEy', '/AB/foo', r'\x\Ab\file'):
+                with self.subTest(value=value, encoding=encoding), self.assertRaises(ValueError):
+                    runtime.validate_dll(value.encode(encoding), {'Alice', 'ab'})
+            runtime.validate_dll('Tables_ab'.encode(encoding), {'ab'})
 
     def test_unavailable_getpass_username(self):
         with patch.dict(os.environ, USERNAME='Fox', USER='Bob'), \
@@ -326,9 +344,115 @@ class CompiledReaderTests(unittest.TestCase):
 
     def test_reproducible_build(self):
         self.assertEqual(self.dll.read_bytes(), DLL.read_bytes())
+        runtime.validate_dll(self.dll.read_bytes())
         config = json.loads(self.dll.with_suffix('.runtimeconfig.json').read_bytes())
         self.assertEqual(config['runtimeOptions']['tfm'], 'net6.0')
         self.assertNotIn('PackageReference', self.dll.with_suffix('.csproj').read_text())
+
+    def decode(self, data, reject=False, dll=None):
+        proc = subprocess.run(['dotnet', str(dll or self.dll), '--hca'], input=data, capture_output=True)
+        if reject:
+            self.assertEqual(proc.returncode, 1)
+            self.assertFalse(proc.stdout)
+            return proc.stderr
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        stats = json.loads(proc.stdout)
+        runtime.validate_json(stats)
+        return stats
+
+    @staticmethod
+    def frame_code(values):
+        code = 14695981039346656037
+        for x in values:
+            for b in struct.pack('<h', min(32767, max(-32768, round(x * 32768)))):
+                code = ((code ^ b) * 1099511628211) & ((1 << 64) - 1)
+        return struct.pack('>Q', code)
+
+    def test_pcm_silence_and_multi_frame_trimming(self):
+        for n in (1, 7, 8, 9):
+            result = self.decode(hca(frames=n) + frame() * n)
+            lengths = [2048] * n
+            lengths[0] -= 20
+            lengths[-1] -= 28
+            codes = b''.join(self.frame_code([0] * length) for length in lengths)
+            self.assertEqual(result, dict(Frames=n, Samples=sum(lengths), Rms=0, PeakAbs=0,
+                                         Active=False, Digest=sha256(codes).hexdigest()))
+
+    def test_pcm_tone_against_direct_imdct(self):
+        # A single nonzero bin with alternating polarity, scale 50 and resolution 15.
+        # Independently evaluate the 256-point synthesis basis and overlap the tails.
+        spectrum = '110110010' + ('001000000000' + '001000000001') * 4
+        data = frame(spectrum)
+        wave = hca(channels=1, size=len(data), extra=b'rva\0' + struct.pack('>f', 0.5)) + data
+        result = self.decode(wave)
+        self.assertEqual(result, self.decode(wave, dll=DLL))
+        self.assertEqual((result['Frames'], result['Samples']), (1, 1000))
+        self.assertTrue(result['Active'])
+        self.assertTrue(1e-4 < result['Rms'] <= result['PeakAbs'] <= 1)
+        table = runtime.HCA_DECODER.split('float[] Window = {')[1].split('};')[0]
+        window = [float(v) for v in re.findall(r'[\d.]+e-\d+', table)]
+        self.assertEqual(len(window), 128)
+        amplitude = 256 * 2 / 4095 * math.sqrt(128) * 2 ** (-13 * 53 / 128) * 0.5
+        values = [0.] * 1152
+        for block in range(8):
+            for i, w in enumerate(window + window[::-1]):
+                basis = math.cos(math.pi / 128 * (i + 64.5) * 0.5) / 8
+                values[128 * block + i] += amplitude * (-1) ** block * basis * w
+        values = values[10:1010]
+        self.assertAlmostEqual(result['Rms'], math.sqrt(sum(x*x for x in values) / len(values)), places=8)
+        self.assertAlmostEqual(result['PeakAbs'], max(map(abs, values)), places=8)
+        self.assertEqual(result['Digest'], sha256(self.frame_code(values)).hexdigest())
+
+    def test_pcm_prefix_delta_and_escape(self):
+        # Force all seven prefix tables. Equal deltas and raw escapes encode the same spectra.
+        for r, code in enumerate(('10', '01', '010', '001', '001', '001', '0010'), 1):
+            head = dict(channels=1, bands=(3, 3, 0, 0), limits=(r, r))
+            results = []
+            for side in ('110' + '110010' * 3, '0101100100111110010'):
+                data = frame(side + code * 24)
+                results.append(self.decode(hca(size=len(data), **head) + data))
+            self.assertTrue(results[0]['Active'])
+            self.assertEqual(*results)
+
+    def test_pcm_stereo_hfr_and_optional_chunks(self):
+        extra = b'vbr\0\0\x40\0\0ath\0\0\1comm\3abc' + b'pad\0'
+        # One low band, one intensity band, one mirrored pair, equal pan.
+        side = '110' + '110010' * 3 + '000' + '0111' * 8
+        data = frame(side + '010' * 16)
+        header = hca(size=0, bands=(4, 1, 1, 2), limits=(1, 1), extra=extra)
+        result = self.decode(header + data)
+        self.assertTrue(result['Active'])
+        self.assertEqual(result['Samples'], 2000)
+        self.assertLess(result['PeakAbs'], 1)
+        # The same bands coded explicitly in both channels, without reconstruction.
+        flat = frame(('110' + '000000' + '110010' * 2) * 2 + '1010' * 16)
+        self.assertEqual(result, self.decode(hca(size=len(flat), bands=(3, 3, 0, 0), limits=(1, 1)) + flat))
+        self.decode(hca(extra=b'ath\0\0\2') + frame(), reject=True)
+
+    def test_pcm_ath_and_evaluation_boundary(self):
+        # At 48 kHz the first ATH entry is 76. With scale 32, noise 4
+        # and the band below the boundary, the curve starts at position 0.
+        bits = '110100000' + '00100000000' * 8
+        data = frame(bits, noise=4, boundary=1)
+        active = self.decode(hca(size=len(data), channels=1, extra=b'ath\0\0\1') + data)
+        fixed = self.decode(hca(size=len(data), channels=1, limits=(14, 14)) + data)
+        self.assertTrue(active['Active'])
+        self.assertEqual(active, fixed)
+        # Moving the same band across the boundary at the 14-to-13 transition.
+        data = frame(bits, noise=85, boundary=1)
+        self.assertEqual(fixed, self.decode(hca(size=len(data), channels=1) + data))
+        data = frame('110100000' + '0010000000' * 8, noise=85)
+        self.assertEqual(self.decode(hca(size=len(data), channels=1, limits=(13, 13)) + data),
+                         self.decode(hca(size=len(data), channels=1) + data))
+
+    def test_pcm_rejects_bad_input(self):
+        for mode in (1, 56, 65535):
+            self.assertIn(b'Unsupported HCA ciph', self.decode(hca(ciph=mode) + frame(), reject=True))
+        for data in (hca() + frame()[:-1], hca() + with_crc(b'\0\0' + frame()[2:-2]),
+                     hca() + frame()[:-1] + bytes([frame()[-1] ^ 1]),
+                     hca()[:-1] + bytes([hca()[-1] ^ 1]) + frame(),
+                     hca() + frame('110111111000'), hca(frames=2) + frame()):
+            self.decode(data, reject=True)
 
     def test_unityfs_textasset_and_lz4_overlap(self):
         root = self.make_fixture(embedded=True)
@@ -376,7 +500,7 @@ class CompiledReaderTests(unittest.TestCase):
         self.rejected(root, b'Invalid HCA CRC')
         awb.write_bytes(afs2())
         for offset in (usm().index(hca()) + len(hca()) - 1, usm().rindex(hca()) + 15,
-                       usm().rindex(with_crc(b'\xff\xff')) + 3):
+                       usm().rindex(frame()) + 3):
             bad = bytearray(usm())
             bad[offset] ^= 1
             (root / 'op_h.usm').write_bytes(bad)
@@ -409,10 +533,12 @@ class CompiledReaderTests(unittest.TestCase):
         self.assertEqual(report['usm']['audio_total_samples'], 1000)
         self.assertEqual(report['usm']['chunk_count'], 8)
         self.assertEqual(report['sheets'][0]['cues'], ['hit'])
-        self.assertEqual(report['sheets'][0]['waveforms'], [dict(
-            awb_source='external', awb_id=7, awb_offset=32, size=68, codec='HCA', hca_version=512,
+        wave, = report['sheets'][0]['waveforms']
+        self.assertEqual(wave.pop('pcm')['Samples'], 2000)
+        self.assertEqual(wave, dict(
+            awb_source='external', awb_id=7, awb_offset=32, size=72, codec='HCA', hca_version=512,
             channels=2, sample_rate=48000, frame_count=1, duration_sec=0.020833,
-            loop_start_sample=10, loop_end_sample=990, ciph=0, encType=0, status='ok')])
+            loop_start_sample=10, loop_end_sample=990, ciph=0, encType=0, status='ok'))
         self.assertEqual((report['plain_hca'], report['protected_hca']), (1, 0))
 
     def test_embedded_32bit_archive_dec_and_posix_basename(self):
@@ -423,7 +549,7 @@ class CompiledReaderTests(unittest.TestCase):
         sheet = report['sheets'][0]
         self.assertEqual(sheet['awb_index'], -1)
         self.assertEqual(sheet['waveforms'][0]['awb_source'], 'embedded')
-        self.assertEqual(sheet['waveforms'][0]['size'], 64)
+        self.assertEqual(sheet['waveforms'][0]['size'], 68)
 
     def test_schema_checked_without_exporting_column_names(self):
         root = self.make_fixture()
@@ -449,7 +575,7 @@ class CompiledReaderTests(unittest.TestCase):
         struct.pack_into('>I', data, last + 4, 57)
         struct.pack_into('>H', data, last + 10, 29)
         for bad in (data + b'\0', usm()[:-1], usm().replace(b'VP90', b'VP80'),
-                    usm().replace(with_crc(b'\xff\xff'), b'\0\0\0\0')):
+                    usm().replace(frame(), bytes(8))):
             (root / 'op_h.usm').write_bytes(bad)
             self.rejected(root)
 
@@ -495,7 +621,11 @@ class LiveRuntimeTests(unittest.TestCase):
             hca_header_crc_ok=19472, hca_header_crc_bad=0, usm_hca_frames=6345,
             usm_hca_frame_crc_ok=6345, usm_hca_frame_crc_bad=0, usm_vp9_frames=4059,
             usm_vp9_intra_frames=68, usm_vp9_inter_frames=3991, usm_vp9_width=1600,
-            usm_vp9_height=900, usm_vp9_errors=0))
+            usm_vp9_height=900, usm_vp9_errors=0, pcm_waveforms_decoded=19472,
+            pcm_usm_frames_decoded=6345, pcm_total_frames_decoded=2641339,
+            pcm_total_samples_decoded=4187415374, pcm_non_silent_waveforms=19463,
+            pcm_usm_non_silent=1, pcm_decode_errors=0, pcm_non_finite_samples=0,
+            pcm_digest=summary['pcm_digest']))
         self.assertEqual(summary, dict(metrics, version='4.6.4', catalog=pins['catalog'],
                                        metadata=pins['metadata'], dll_sha256=sha256(DLL.read_bytes()).hexdigest()))
         self.assertEqual({p.name for p in TARGET.iterdir()}, set(runtime.ARTIFACTS) | {'verified.json'})
@@ -507,6 +637,8 @@ class LiveRuntimeTests(unittest.TestCase):
             self.assertNotRegex(text, r'(?i)key|payload|hashset|cipher|encrypt|decrypt|token|auth|login')
         self.assertEqual((TARGET / 'UnityFsReader.cs').read_text('utf-8'), runtime.UNITY_FS)
         self.assertEqual((TARGET / 'CriFormats.cs').read_text('utf-8'), runtime.CRI_FORMATS)
+        self.assertEqual((TARGET / 'HcaDecoder.cs').read_text('utf-8'), runtime.HCA_DECODER)
+        runtime.validate_dll(DLL.read_bytes())
         self.assertEqual((TARGET / 'CheckAudioRuntime.cs').read_bytes(),
                          (runtime.TEMPLATES / 'CheckAudioRuntime.cs.in').read_bytes())
         waves = [w for s in self.report['sheets'] for w in s['waveforms']]
@@ -517,6 +649,24 @@ class LiveRuntimeTests(unittest.TestCase):
                          'framerate_n', 'framerate_d', 'audio_sample_rate', 'audio_channels',
                          'audio_total_samples')], [1600, 900, 4059, 30000, 1001, 48000, 2, 6497040])
 
+    def test_live_pcm_levels(self):
+        report = self.report
+        waves = [(s['category'].lower(), w['pcm']) for s in report['sheets'] + report['bundle_rows']
+                 for w in s['waveforms']]
+        active = [p for _, p in waves if p['Active']]
+        print(f"\nActive PCM {len(active)}/{len(waves)} ({len(active)/len(waves):.4%}), "
+              f"maximum raw peak {max(p['PeakAbs'] for p in active)}, "
+              f"movie peak {report['pcm_usm']['PeakAbs']}, movie RMS {report['pcm_usm']['Rms']}")
+        for category in ('bgm', 'voice', 'se'):
+            group = [p for kind, p in waves if kind == category and p['Active']]
+            self.assertTrue(group)
+            example = group[len(group) // 2]
+            print(f"{category} active {len(group)}, example peak {example['PeakAbs']}, RMS {example['Rms']}")
+            self.assertGreater(example['Rms'], 1e-6)
+            self.assertTrue(0 < example['PeakAbs'] <= 1.5)
+        self.assertTrue(0 < report['pcm_usm']['PeakAbs'] <= 1.5)
+        self.assertEqual(report['pcm_digest'], json.loads((TARGET / 'verified.json').read_bytes())['pcm_digest'])
+
     def test_table_mismatches(self):
         with self.assertRaises(ValueError):
             runtime.verify_report(self.db, {}, self.manifest)
@@ -526,7 +676,9 @@ class LiveRuntimeTests(unittest.TestCase):
                       ('hca_header_crc_bad',), ('usm_hca_frame_crc_ok',), ('usm_vp9_inter_frames',),
                       ('sheets', 0, 'awb_index'), ('sheets', 0, 'cues', 0),
                       ('sheets', 0, 'waveforms', 0, 'size'), ('usm', 'video_width'),
-                      ('usm_streams', 1, 'filename'), ('usm_chunks', 2, 'total_bytes')]:
+                      ('usm_streams', 1, 'filename'), ('usm_chunks', 2, 'total_bytes'),
+                      ('pcm_total_samples_decoded',), ('pcm_digest',), ('pcm_decode_errors',),
+                      ('pcm_usm', 'Samples'), ('pcm_non_finite_samples',)]:
             with self.subTest(field=field), self.assertRaises(ValueError):
                 report = self.report
                 target = report
@@ -541,7 +693,16 @@ class LiveRuntimeTests(unittest.TestCase):
 
     def test_pin_drift_after_staging(self):
         pins = runtime.read_pins()
+        inspect = runtime.inspect_runtime
+
+        def compare_rebuild(dll, *args):
+            self.assertEqual(runtime._digest(dll), runtime._digest(DLL))
+            report = inspect(dll, *args)
+            self.assertEqual(report['pcm_digest'], self.report['pcm_digest'])
+            return report
+
         with patch.object(runtime, 'read_pins', side_effect=[pins, dict(pins, metadata='changed')]), \
+                patch.object(runtime, 'inspect_runtime', side_effect=compare_rebuild), \
                 patch.object(runtime, 'publish_atomic_set') as publish:
             with self.assertRaisesRegex(ValueError, 'input pins'):
                 runtime.build()

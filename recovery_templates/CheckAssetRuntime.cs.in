@@ -1,0 +1,349 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace AssetCatalogRuntime;
+
+internal static class CheckAssetRuntime
+{
+    private static bool Slot(int index, int count) => (uint)index < (uint)count;
+
+    private static void FailIf(bool condition, List<string> errors, string issue)
+    {
+        if (condition) errors.Add(issue);
+    }
+
+    private static void Dependencies(AssetCatalog data, Dictionary<string, object> report, List<string> errors)
+    {
+        int count = data.Bundles.Length;
+        var links = new List<int>?[count];
+        var incoming = new int[count];
+        var seen = new Dictionary<(int, int), byte>();
+        int missingSources = 0, missingTargets = 0, duplicateEdges = 0;
+        foreach (var edge in data.Edges)
+        {
+            bool from = Slot(edge.From, count);
+            bool to = Slot(edge.To, count);
+            if (!from) ++missingSources;
+            if (!to) ++missingTargets;
+            if (!from || !to) continue;
+            if (!seen.TryAdd((edge.From, edge.To), 0))
+            {
+                ++duplicateEdges;
+                continue;
+            }
+            (links[edge.From] ??= new()).Add(edge.To);
+            ++incoming[edge.To];
+        }
+
+        var remaining = (int[])incoming.Clone();
+        var queue = new Queue<int>();
+        var order = new List<int>(count);
+        var paths = new Dictionary<string, byte>(StringComparer.Ordinal);
+        int active = 0, outMismatch = 0, inMismatch = 0, redacted = 0;
+        bool bundleError = false;
+        for (int i = 0; i < count; ++i)
+        {
+            Bundle bundle = data.Bundles[i];
+            int outgoing = links[i]?.Count ?? 0;
+            if (bundle.Outgoing != outgoing) ++outMismatch;
+            if (bundle.Incoming != incoming[i]) ++inMismatch;
+            if (outgoing != 0 || incoming[i] != 0) ++active;
+            if (incoming[i] == 0) queue.Enqueue(i);
+            if (bundle.Path is null) ++redacted;
+            else if (bundle.Path.Length == 0 || !paths.TryAdd(bundle.Path, 0)) bundleError = true;
+            bundleError |= bundle.Id != i || bundle.Size < 0 || string.IsNullOrEmpty(bundle.Category)
+                || bundle.Linked is < 0 or > 1;
+        }
+        while (queue.TryDequeue(out int source))
+        {
+            order.Add(source);
+            if (links[source] is null) continue;
+            foreach (int target in links[source]!)
+                if (--remaining[target] == 0) queue.Enqueue(target);
+        }
+
+        bool cycle = order.Count != count;
+        var (maxDeps, maxBytes) = cycle ? (0, 0L) : LoadBudget(data.Bundles, links, incoming, order);
+        report.Add("bundles_total", count);
+        report.Add("redacted_bundle_paths", redacted);
+        report.Add("dependency_edges", data.Edges.Length);
+        report.Add("missing_dep_sources", missingSources);
+        report.Add("missing_dep_targets", missingTargets);
+        report.Add("duplicate_edges", duplicateEdges);
+        report.Add("dag_active_nodes", active);
+        report.Add("dag_cycles", cycle ? 1 : 0);
+        report.Add("dag_unordered_nodes", count - order.Count);
+        report.Add("out_dep_mismatches", outMismatch);
+        report.Add("in_dep_mismatches", inMismatch);
+        report.Add("max_transitive_deps", maxDeps);
+        report.Add("max_transitive_bytes", maxBytes);
+        FailIf(bundleError, errors, "bundle_inventory");
+        FailIf(missingSources + missingTargets + duplicateEdges != 0, errors, "dependency_edges");
+        FailIf(cycle, errors, "dependency_cycle");
+        FailIf(outMismatch + inMismatch != 0, errors, "dependency_degrees");
+    }
+
+    private static (int MaxDeps, long MaxBytes) LoadBudget(Bundle[] bundles, List<int>?[] links,
+        int[] incoming, List<int> order)
+    {
+        var memo = new Dictionary<int, byte>?[bundles.Length];
+        int maxDeps = 0;
+        long maxBytes = 0;
+        for (int i = order.Count - 1; i >= 0; --i)
+        {
+            int source = order[i];
+            if (links[source] is null) continue;
+            var union = new Dictionary<int, byte>();
+            long bytes = 0;
+            foreach (int target in links[source]!)
+            {
+                if (union.TryAdd(target, 0)) bytes = checked(bytes + bundles[target].Size);
+                if (memo[target] is { } descendants)
+                    foreach (var (item, _) in descendants)
+                        if (union.TryAdd(item, 0)) bytes = checked(bytes + bundles[item].Size);
+                if (--incoming[target] == 0) memo[target] = null;
+            }
+            maxDeps = Math.Max(maxDeps, union.Count);
+            maxBytes = Math.Max(maxBytes, bytes);
+            if (incoming[source] != 0) memo[source] = union;
+        }
+        return (maxDeps, maxBytes);
+    }
+
+    private static int Paths(AssetCatalog data, Dictionary<string, object> report, List<string> errors)
+    {
+        var templates = data.Templates;
+        bool invalidTemplate = templates.Where((row, i) => row.Id != i || row.Parts < 0
+            || row.SourceMatches < 0 || row.Value == "").Any();
+        FailIf(invalidTemplate, errors, "template_inventory");
+        if (invalidTemplate) return 1;
+
+        var sourcePairs = new Dictionary<(int, int), byte>();
+        var expected = new Dictionary<(int, int), PathMatch>();
+        var sourceTemplates = new int[templates.Length];
+        var publicTemplates = new Dictionary<int, byte>();
+        var redactedTemplates = new Dictionary<int, byte>();
+        var publicBundles = new Dictionary<int, byte>();
+        var redactedBundles = new Dictionary<int, byte>();
+        int redactedRows = 0, mismatches = 0;
+        foreach (var row in data.SourceMatches)
+        {
+            var pair = (row.Bundle, row.Template);
+            if (!Slot(row.Bundle, data.Bundles.Length) || !Slot(row.Template, templates.Length)
+                || !sourcePairs.TryAdd(pair, 0) || row.Linked != data.Bundles[row.Bundle].Linked)
+            {
+                ++mismatches;
+                continue;
+            }
+
+            ++sourceTemplates[row.Template];
+            if (data.Bundles[row.Bundle].Path is null)
+            {
+                if (row.First is not null || row.Second is not null) ++mismatches;
+                ++redactedRows;
+                redactedBundles.TryAdd(row.Bundle, 0);
+                redactedTemplates.TryAdd(row.Template, 0);
+            }
+            else
+            {
+                expected.Add(pair, row);
+            }
+        }
+        for (int i = 0; i < templates.Length; ++i)
+            if (templates[i].SourceMatches != sourceTemplates[i]) ++mismatches;
+
+        var index = new ResourcePathIndex(templates);
+        int rows = 0;
+        for (int i = 0; i < data.Bundles.Length; ++i)
+        {
+            string? path = data.Bundles[i].Path;
+            if (path is null) continue;
+            foreach (var (id, first, second) in index.Matches(path))
+            {
+                ++rows;
+                publicTemplates.TryAdd(id, 0);
+                publicBundles.TryAdd(i, 0);
+                if (!expected.Remove((i, id), out var wanted) || wanted.First != first || wanted.Second != second)
+                    ++mismatches;
+            }
+        }
+        mismatches += expected.Count;
+        report.Add("templates_total", templates.Length);
+        report.Add("redacted_templates", templates.Count(row => row.Value is null));
+        report.Add("templates_matched", publicTemplates.Count);
+        report.Add("bundles_matched", publicBundles.Count);
+        report.Add("template_match_rows", rows);
+        report.Add("redacted_matched_bundles", redactedBundles.Count);
+        report.Add("redacted_matched_templates", redactedTemplates.Count);
+        report.Add("redacted_only_matched_templates",
+            templates.Count(row => redactedTemplates.TryGetValue(row.Id, out _) && !publicTemplates.TryGetValue(row.Id, out _)));
+        report.Add("redacted_template_match_rows", redactedRows);
+        report.Add("source_templates_matched", sourceTemplates.Count(value => value != 0));
+        report.Add("source_bundles_matched", publicBundles.Count + redactedBundles.Count);
+        report.Add("source_template_match_rows", data.SourceMatches.Length);
+        FailIf(mismatches != 0, errors, "template_parity");
+        return mismatches;
+    }
+
+    private static void ImagesAndFonts(AssetCatalog data, Dictionary<string, object> report, List<string> errors)
+    {
+        int bundles = data.Bundles.Length;
+        var spriteCounts = new int[3];
+        var textureCounts = new int[3];
+        var spriteRefs = new Dictionary<(int, int, long), byte>();
+        var textureRefs = new Dictionary<(int, int, long), Texture>();
+        var emptyAtlasRefs = new Dictionary<(int, long), byte>();
+        var fontRefs = new Dictionary<(int, long), byte>();
+        bool imageRefs = false, fontError = false;
+        foreach (var font in data.Fonts)
+        {
+            fontError |= !Slot(font.Bundle, bundles) || !fontRefs.TryAdd((font.Bundle, font.Object), 0)
+                || font.Kind is < 0 or > 1 || font.DeclaredGlyphs < 0 || font.DeclaredCharacters < 0
+                || font.Atlases.Length == 0 || (font.Kind == 0 && font.DeclaredCharacters != 0);
+            if (font.Kind == 0)
+                foreach (var atlas in font.Atlases)
+                    if (atlas.File == 0) emptyAtlasRefs.TryAdd((font.Bundle, atlas.Object), 0);
+        }
+
+        int invalidSprites = 0, nonFinite = 0, invalidTextures = 0, emptyAtlases = 0;
+        foreach (var sprite in data.Sprites)
+        {
+            if (Slot(sprite.Area, spriteCounts.Length)) ++spriteCounts[sprite.Area];
+            else imageRefs = true;
+            imageRefs |= !Slot(sprite.Bundle, bundles) || !spriteRefs.TryAdd((sprite.Area, sprite.Bundle, sprite.Object), 0);
+            if (!double.IsFinite(sprite.X) || !double.IsFinite(sprite.Y) || !double.IsFinite(sprite.Width)
+                || !double.IsFinite(sprite.Height) || !double.IsFinite(sprite.PivotX)
+                || !double.IsFinite(sprite.PivotY) || !double.IsFinite(sprite.PixelsPerUnit)) ++nonFinite;
+            if (sprite.X < 0 || sprite.Y < 0 || sprite.Width <= 0 || sprite.Height <= 0 || sprite.PixelsPerUnit <= 0)
+                ++invalidSprites;
+        }
+        foreach (var texture in data.Textures)
+        {
+            if (Slot(texture.Area, textureCounts.Length)) ++textureCounts[texture.Area];
+            else imageRefs = true;
+            imageRefs |= !Slot(texture.Bundle, bundles)
+                || !textureRefs.TryAdd((texture.Area, texture.Bundle, texture.Object), texture);
+            if (texture.Area == 2 && texture.Width == 0 && texture.Height == 0 && texture.Format == 4
+                && emptyAtlasRefs.TryGetValue((texture.Bundle, texture.Object), out _)) ++emptyAtlases;
+            else if (texture.Width <= 0 || texture.Height <= 0 || texture.Format < 0) ++invalidTextures;
+        }
+        foreach (var font in data.Fonts)
+            foreach (var atlas in font.Atlases)
+                fontError |= atlas.File != 0 || !textureRefs.TryGetValue((2, font.Bundle, atlas.Object), out _);
+
+        var glyphCounts = new int[data.Fonts.Length];
+        var glyphRefs = new Dictionary<(int, int), byte>();
+        foreach (var glyph in data.Glyphs)
+        {
+            if (!Slot(glyph.Font, data.Fonts.Length))
+            {
+                fontError = true;
+                continue;
+            }
+            Font font = data.Fonts[glyph.Font];
+            fontError |= glyph.Position != glyphCounts[glyph.Font]++ || !glyphRefs.TryAdd((glyph.Font, glyph.Index), 0)
+                || !Slot(glyph.Atlas, font.Atlases.Length) || glyph.Index < 0 || glyph.Class < 0
+                || glyph.X < 0 || glyph.Y < 0 || glyph.Width < 0 || glyph.Height < 0 || glyph.Scale <= 0
+                || !double.IsFinite(glyph.MetricWidth) || !double.IsFinite(glyph.MetricHeight)
+                || !double.IsFinite(glyph.BearingX) || !double.IsFinite(glyph.BearingY)
+                || !double.IsFinite(glyph.Advance) || !double.IsFinite(glyph.Scale);
+        }
+        for (int i = 0; i < data.Fonts.Length; ++i)
+            fontError |= glyphCounts[i] != (data.Fonts[i].Kind == 1 ? data.Fonts[i].DeclaredGlyphs : 0);
+
+        report.Add("sprites_total", data.Sprites.Length);
+        report.Add("atlas_sprites", spriteCounts[0]);
+        report.Add("image_sprites", spriteCounts[1]);
+        report.Add("static_sprites", spriteCounts[2]);
+        report.Add("non_finite_sprites", nonFinite);
+        report.Add("invalid_dim_sprites", invalidSprites);
+        report.Add("textures_total", data.Textures.Length);
+        report.Add("atlas_textures", textureCounts[0]);
+        report.Add("image_textures", textureCounts[1]);
+        report.Add("static_textures", textureCounts[2]);
+        report.Add("invalid_dim_textures", invalidTextures);
+        report.Add("empty_legacy_atlas_textures", emptyAtlases);
+        report.Add("fonts_total", data.Fonts.Length);
+        report.Add("glyphs_total", data.Glyphs.Length);
+        FailIf(imageRefs, errors, "image_inventory");
+        FailIf(invalidSprites + nonFinite != 0, errors, "sprite_geometry");
+        FailIf(invalidTextures != 0, errors, "texture_dimensions");
+        FailIf(fontError, errors, "font_inventory");
+    }
+
+    private static void Shaders(AssetCatalog data, Dictionary<string, object> report, List<string> errors)
+    {
+        var refs = new Dictionary<(int, int, long), byte>();
+        int staticCount = 0, baseCount = 0, staticProps = 0, baseProps = 0;
+        bool invalid = false;
+        foreach (var shader in data.Shaders)
+        {
+            if (shader.Area == 2)
+            {
+                ++staticCount;
+                invalid |= !Slot(shader.Container, data.Bundles.Length);
+            }
+            else if (shader.Area == 3)
+            {
+                ++baseCount;
+                invalid |= !Slot(shader.Container, data.BaseFiles.Length);
+            }
+            else invalid = true;
+            invalid |= !refs.TryAdd((shader.Area, shader.Container, shader.Object), 0)
+                || shader.Passes.Length == 0 || shader.Passes.Any(n => n < 0);
+        }
+        var positions = new int[data.Shaders.Length];
+        foreach (var prop in data.Properties)
+        {
+            if (!Slot(prop.Shader, data.Shaders.Length))
+            {
+                invalid = true;
+                continue;
+            }
+            if (data.Shaders[prop.Shader].Area == 2) ++staticProps;
+            else ++baseProps;
+            invalid |= prop.Position != positions[prop.Shader]++ || prop.Kind is < 0 or > 4
+                || !double.IsFinite(prop.X) || !double.IsFinite(prop.Y)
+                || !double.IsFinite(prop.Z) || !double.IsFinite(prop.W);
+        }
+        report.Add("shaders_total", data.Shaders.Length);
+        report.Add("static_shaders", staticCount);
+        report.Add("base_shaders", baseCount);
+        report.Add("shader_properties_total", data.Properties.Length);
+        report.Add("static_shader_properties", staticProps);
+        report.Add("base_shader_properties", baseProps);
+        FailIf(invalid, errors, "shader_inventory");
+    }
+
+    public static int Main(string[] args)
+    {
+        if (args.Length != 1) return 2;
+        try
+        {
+            byte[] bytes = File.ReadAllBytes(args[0]);
+            using var input = new MemoryStream(bytes, false);
+            AssetCatalog data = AssetCatalog.Read(input);
+            using var output = new MemoryStream(bytes.Length);
+            data.Write(output);
+            bool same = bytes.AsSpan().SequenceEqual(output.GetBuffer().AsSpan(0, checked((int)output.Length)));
+            var errors = new List<string>();
+            var report = new Dictionary<string, object> { ["roundtrip_bytes"] = same ? bytes.Length : 0 };
+            FailIf(!same, errors, "archive_roundtrip");
+            Dependencies(data, report, errors);
+            int mismatches = Paths(data, report, errors)
+                + (int)report["out_dep_mismatches"] + (int)report["in_dep_mismatches"];
+            ImagesAndFonts(data, report, errors);
+            Shaders(data, report, errors);
+            report.Add("parity_mismatches", mismatches);
+            report.Add("errors", errors);
+            Console.WriteLine(JsonSerializer.Serialize(report));
+            return errors.Count == 0 ? 0 : 1;
+        }
+        catch (Exception error) when (error is IOException or InvalidDataException
+            or DecoderFallbackException or RegexMatchTimeoutException or OverflowException)
+        {
+            return 2;
+        }
+    }
+}

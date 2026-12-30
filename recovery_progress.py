@@ -12,6 +12,8 @@ from compare_dmm import OUT, write_csv
 from metadata_extract import DEFAULT_DATA, Metadata
 from snapshot import sha
 
+MASTER_DB = Path(__file__).resolve().parent / '.local/database/disgaea.sqlite3'
+
 
 def callback_metadata(db, metadata_hash):
     raw = (DEFAULT_DATA / 'il2cpp_data/Metadata/global-metadata.dat').read_bytes()
@@ -85,6 +87,21 @@ def _strict_json_equal(a, b):
     return a == b
 
 
+def _is_sha256(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdef' for c in value)
+
+
+def _require_nonneg_int_dict(mapping, key, message):
+    if not isinstance(mapping, dict) or key not in mapping:
+        raise ValueError(message)
+    sub = mapping[key]
+    if (not isinstance(sub, dict)
+            or not all(isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                       for k, v in sub.items())):
+        raise ValueError(message)
+    return sub
+
+
 def default_counts(checks):
     # Earlier builds counted numeric defaults only and did not report a total.
     numeric = checks['numeric_defaults']
@@ -104,6 +121,8 @@ REQUIRED_SUMMARIES = (
     'scene_graph_summary.json', 'resource_paths_summary.json', 'collections_summary.json',
     'prefab_graph_summary.json', 'audio_runtime_summary.json', 'protocol/verified.json',
     'animator_runtime_summary.json', 'base_graph_summary.json',
+    'ui_scene_runtime_summary.json', 'asset_runtime_summary.json',
+    'master_runtime_summary.json',
 )
 
 
@@ -813,6 +832,7 @@ def collect(require_all=False):
             if len(csv_rows) != col['accepted_collection_indices'] or csv_pairs != set(accepted_map.items()):
                 raise ValueError(msg)
             out['collections'] = col
+        pg_manifest_sha = None
         prefab_graph = DEST / 'prefab_graph_summary.json'
         if prefab_graph.exists():
             report = json.loads(prefab_graph.read_text())
@@ -965,6 +985,7 @@ def collect(require_all=False):
                         pg['script_bearing_bundles'] != out['prefab_recovery']['bundles']
                         or pg['target_monobehaviours'] != out['prefab_recovery']['decoded']))):
                 raise ValueError(msg)
+            pg_manifest_sha = report.get('prefabs_manifest_sha256')
             out['prefab_graph'] = {
                 **pg,
                 'ui_nodes_total': ui_total,
@@ -1004,11 +1025,17 @@ def collect(require_all=False):
                        'usm_hca_frame_crc_ok', 'usm_hca_frame_crc_bad',
                        'usm_vp9_frames', 'usm_vp9_intra_frames', 'usm_vp9_inter_frames',
                        'usm_vp9_width', 'usm_vp9_height', 'usm_vp9_errors',
+                       'pcm_waveforms_decoded', 'pcm_usm_frames_decoded',
+                       'pcm_total_frames_decoded', 'pcm_total_samples_decoded',
+                       'pcm_non_silent_waveforms', 'pcm_usm_non_silent',
+                       'pcm_decode_errors', 'pcm_non_finite_samples',
                        'parity_mismatches')
             ar = {k: _require_nonneg_int(report, k, msg) for k in ar_keys}
             for k in ar_keys:
                 _require_nonneg_int(ar_ver, k, msg)
-            if (ar['plain_hca'] + ar['protected_hca'] != ar['streaming_waveforms']
+            pcm_digest = report.get('pcm_digest')
+            if (not _is_sha256(pcm_digest)
+                    or ar['plain_hca'] + ar['protected_hca'] != ar['streaming_waveforms']
                     or ar['protected_hca'] != 0
                     or ar['bundle_plain_hca'] + ar['bundle_protected_hca'] != ar['bundle_waveforms']
                     or ar['bundle_protected_hca'] != 0
@@ -1023,22 +1050,33 @@ def collect(require_all=False):
                     or ar['usm_hca_frame_crc_bad'] != 0
                     or ar['usm_vp9_intra_frames'] + ar['usm_vp9_inter_frames'] != ar['usm_vp9_frames']
                     or ar['usm_vp9_errors'] != 0
+                    or ar['pcm_waveforms_decoded'] != ar['total_waveforms']
+                    or ar['pcm_usm_frames_decoded'] != ar['usm_hca_frames']
+                    or ar['pcm_total_frames_decoded'] < ar['pcm_usm_frames_decoded']
+                    or (ar['pcm_waveforms_decoded'] > 0
+                        and ar['pcm_total_frames_decoded'] <= ar['pcm_usm_frames_decoded'])
+                    or ar['pcm_total_samples_decoded'] <= 0
+                    or ar['pcm_non_silent_waveforms'] == 0
+                    or ar['pcm_non_silent_waveforms'] > ar['pcm_waveforms_decoded']
+                    or ar['pcm_usm_non_silent'] != 1
+                    or ar['pcm_decode_errors'] != 0
+                    or ar['pcm_non_finite_samples'] != 0
                     or ar['parity_mismatches'] != 0
-                    or ('audio_video' in out and (
-                        ar['acf_tables'] != out['audio_video']['acf_tables']
-                        or ar['acf_rows'] != out['audio_video']['acf_rows']
-                        or ar['streaming_sheets'] != out['audio_video']['streaming_sheets']
-                        or ar['bundle_files'] != out['audio_video']['sound_bundles']
-                        or ar['bundle_sheets'] != out['audio_video']['bundle_sheets']
-                        or ar['total_sheets'] != out['audio_video']['sheets']
-                        or ar['total_cues'] != out['audio_video']['cues']
-                        or ar['total_waveforms'] != out['audio_video']['waveforms']
-                        or ar['bundle_anomalies'] != out['audio_video']['anomalies']
-                        or ar['usm_chunks'] != out['audio_video']['usm_chunks']
-                        or ar['usm_size'] != out['audio_video']['usm_size']
-                        or ar['usm_aligned'] != out['audio_video']['usm_aligned']))):
+                    or 'audio_video' not in out
+                    or ar['acf_tables'] != out['audio_video']['acf_tables']
+                    or ar['acf_rows'] != out['audio_video']['acf_rows']
+                    or ar['streaming_sheets'] != out['audio_video']['streaming_sheets']
+                    or ar['bundle_files'] != out['audio_video']['sound_bundles']
+                    or ar['bundle_sheets'] != out['audio_video']['bundle_sheets']
+                    or ar['total_sheets'] != out['audio_video']['sheets']
+                    or ar['total_cues'] != out['audio_video']['cues']
+                    or ar['total_waveforms'] != out['audio_video']['waveforms']
+                    or ar['bundle_anomalies'] != out['audio_video']['anomalies']
+                    or ar['usm_chunks'] != out['audio_video']['usm_chunks']
+                    or ar['usm_size'] != out['audio_video']['usm_size']
+                    or ar['usm_aligned'] != out['audio_video']['usm_aligned']):
                 raise ValueError(msg)
-            out['audio_runtime'] = {**ar, 'dll_sha256': dll_sha}
+            out['audio_runtime'] = {**ar, 'pcm_digest': pcm_digest, 'dll_sha256': dll_sha}
         animator_runtime = DEST / 'animator_runtime_summary.json'
         if animator_runtime.exists():
             report = json.loads(animator_runtime.read_text())
@@ -1110,6 +1148,7 @@ def collect(require_all=False):
                         or btr['unsupported'] != out['base_traces']['unsupported_attempts']))):
                 raise ValueError(msg)
             out['animator_runtime'] = {**an, **domains, 'dll_sha256': dll_sha}
+        bg_manifest_sha = None
         base_graph = DEST / 'base_graph_summary.json'
         if base_graph.exists():
             report = json.loads(base_graph.read_text())
@@ -1274,6 +1313,7 @@ def collect(require_all=False):
                         bg['external_entries'],
                     )):
                 raise ValueError(msg)
+            bg_manifest_sha = bm_sha
             out['base_graph'] = {
                 **bg,
                 'ui_nodes_total': ui_total,
@@ -1283,6 +1323,310 @@ def collect(require_all=False):
                 'animators': ui_animators,
                 'csharp_dll_sha256': dll_sha,
             }
+        ui_scene_runtime = DEST / 'ui_scene_runtime_summary.json'
+        if ui_scene_runtime.exists():
+            report = json.loads(ui_scene_runtime.read_text())
+            msg = 'UI scene runtime catalog/metadata mismatch or errors'
+            us_verified_path = DEST / 'ui_scene_runtime/verified.json'
+            us_dll_path = DEST / 'ui_scene_runtime/UiSceneRuntime.dll'
+            dll_sha = report.get('dll_sha256') if isinstance(report, dict) else None
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []
+                    or not _is_sha256(dll_sha)
+                    or not us_verified_path.is_file() or not us_dll_path.is_file()
+                    or sha(us_dll_path.read_bytes()) != dll_sha):
+                raise ValueError(msg)
+            us_ver = json.loads(us_verified_path.read_text())
+            if not isinstance(us_ver, dict) or not _strict_json_equal(us_ver, report):
+                raise ValueError(msg)
+            scene_rows = db.execute('SELECT scene, path, digest FROM scenes.scenes ORDER BY scene').fetchall()
+            expected_scenes_sha = sha(json.dumps(
+                [[int(s), str(p), str(d)] for s, p, d in scene_rows],
+                separators=(',', ':'),
+            ).encode('utf-8'))
+            if (report.get('scenes_sha256') != expected_scenes_sha
+                    or bg_manifest_sha is None
+                    or report.get('base_manifest_sha256') != bg_manifest_sha
+                    or pg_manifest_sha is None
+                    or report.get('prefabs_manifest_sha256') != pg_manifest_sha
+                    or 'scene_graph' not in out
+                    or 'base_graph' not in out
+                    or 'prefab_graph' not in out
+                    or 'ui_wiring' not in out):
+                raise ValueError(msg)
+            us_keys = ('roundtrip_bytes', 'containers', 'scenes', 'base_binary_files',
+                       'game_objects', 'transforms', 'rect_transforms', 'components',
+                       'ui_nodes_total', 'canvases', 'canvas_groups', 'cameras', 'animators',
+                       'root_canvases', 'nested_canvases', 'override_sorting_canvases',
+                       'nested_override_sorting_canvases', 'active_self_count',
+                       'active_in_hierarchy_count', 'inactive_by_ancestor_count',
+                       'layout_rects_solved', 'layout_positive_area_rects',
+                       'layout_zero_or_neg_area_rects', 'layout_non_finite',
+                       'canvas_groups_non_finite_alpha', 'canvas_groups_blocking',
+                       'canvas_groups_non_interactable', 'stored_event_edges_total',
+                       'evaluated_event_edges', 'scene_event_edges', 'prefab_event_edges',
+                       'base_event_edges', 'bound_local_targets', 'null_event_targets',
+                       'external_event_targets', 'missing_local_targets',
+                       'reachable_bound_events', 'inactive_or_blocked_events',
+                       'redacted_strings', 'parity_mismatches')
+            us = {k: _require_nonneg_int(report, k, msg) for k in us_keys}
+            for k in us_keys:
+                _require_nonneg_int(us_ver, k, msg)
+            rbf = _require_nonneg_int_dict(report, 'redacted_by_field', msg)
+            sg_ref, bg_ref, uw_ref = out['scene_graph'], out['base_graph'], out['ui_wiring']
+            if (sum(rbf.values()) != us['redacted_strings']
+                    or us['parity_mismatches'] != 0
+                    or us['roundtrip_bytes'] <= 0
+                    or us['layout_non_finite'] != 0
+                    or us['canvas_groups_non_finite_alpha'] != 0
+                    or us['missing_local_targets'] != 0
+                    or us['scenes'] + us['base_binary_files'] != us['containers']
+                    or us['scenes'] != out['scenes']
+                    or us['transforms'] + us['rect_transforms'] != us['game_objects']
+                    or us['canvases'] + us['canvas_groups'] + us['cameras'] + us['animators']
+                    != us['ui_nodes_total']
+                    or us['root_canvases'] + us['nested_canvases'] != us['canvases']
+                    or not (us['nested_override_sorting_canvases'] <= us['override_sorting_canvases']
+                            <= us['canvases'])
+                    or us['nested_override_sorting_canvases'] > us['nested_canvases']
+                    or us['active_in_hierarchy_count'] + us['inactive_by_ancestor_count']
+                    != us['active_self_count']
+                    or us['active_self_count'] > us['game_objects']
+                    or us['layout_rects_solved'] != us['rect_transforms']
+                    or us['layout_positive_area_rects'] + us['layout_zero_or_neg_area_rects']
+                    != us['layout_rects_solved']
+                    or us['canvas_groups_blocking'] > us['canvas_groups']
+                    or us['canvas_groups_non_interactable'] > us['canvas_groups']
+                    or us['evaluated_event_edges'] != us['scene_event_edges'] + us['base_event_edges']
+                    or us['evaluated_event_edges'] + us['prefab_event_edges']
+                    != us['stored_event_edges_total']
+                    or us['bound_local_targets'] + us['null_event_targets']
+                    + us['external_event_targets'] + us['missing_local_targets']
+                    != us['evaluated_event_edges']
+                    or us['reachable_bound_events'] + us['inactive_or_blocked_events']
+                    != us['bound_local_targets']
+                    or us['scenes'] != sg_ref['scenes']
+                    or us['base_binary_files'] != bg_ref['binary_files']
+                    or us['game_objects'] != sg_ref['game_objects'] + bg_ref['game_objects']
+                    or us['transforms'] != sg_ref['transforms'] + bg_ref['transforms']
+                    or us['rect_transforms'] != sg_ref['rect_transforms'] + bg_ref['rect_transforms']
+                    or us['components'] != sg_ref['components'] + bg_ref['components']
+                    or us['ui_nodes_total'] != sg_ref['ui_nodes_total'] + bg_ref['ui_nodes_total']
+                    or us['canvases'] != sg_ref['canvases'] + bg_ref['canvases']
+                    or us['canvas_groups'] != sg_ref['canvas_groups'] + bg_ref['canvas_groups']
+                    or us['cameras'] != sg_ref['cameras'] + bg_ref['cameras']
+                    or us['animators'] != sg_ref['animators'] + bg_ref['animators']
+                    or us['stored_event_edges_total'] != uw_ref['persistent_edges_stored']):
+                raise ValueError(msg)
+            out['ui_scene_runtime'] = {**us, 'redacted_by_field': rbf, 'dll_sha256': dll_sha}
+        asset_runtime = DEST / 'asset_runtime_summary.json'
+        if asset_runtime.exists():
+            report = json.loads(asset_runtime.read_text())
+            msg = 'Asset catalog runtime catalog/metadata mismatch or errors'
+            asr_verified_path = DEST / 'asset_runtime/verified.json'
+            asr_dll_path = DEST / 'asset_runtime/AssetCatalogRuntime.dll'
+            dll_sha = report.get('dll_sha256') if isinstance(report, dict) else None
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []
+                    or not _is_sha256(dll_sha)
+                    or not asr_verified_path.is_file() or not asr_dll_path.is_file()
+                    or sha(asr_dll_path.read_bytes()) != dll_sha):
+                raise ValueError(msg)
+            asr_ver = json.loads(asr_verified_path.read_text())
+            if not isinstance(asr_ver, dict) or not _strict_json_equal(asr_ver, report):
+                raise ValueError(msg)
+            constants_path = DEST / 'gameplay/constants.csv'
+            dep_catalog = report.get('dependency_catalog')
+            dep_snapshot = report.get('dependency_snapshot')
+            if (not constants_path.is_file()
+                    or report.get('constants_sha256') != sha(constants_path.read_bytes())
+                    or not images_manifest.is_file()
+                    or report.get('manifest_summary_sha256') != sha(images_manifest.read_bytes())
+                    or not _is_sha256(dep_catalog)
+                    or not _is_sha256(dep_snapshot)
+                    or not MASTER_DB.is_file()):
+                raise ValueError(msg)
+            with closing(sqlite3.connect(MASTER_DB.resolve().as_uri() + '?mode=ro', uri=True)) as master_db:
+                master_db.execute('PRAGMA query_only=ON')
+                dep_meta = dict(master_db.execute(
+                    "SELECT key, value FROM metadata WHERE key IN ('catalog_sha256','snapshot_sha256','version')"
+                ).fetchall())
+            if dep_meta != {'catalog_sha256': dep_catalog,
+                            'snapshot_sha256': dep_snapshot,
+                            'version': code['version']}:
+                raise ValueError(msg)
+            if ('resource_paths' not in out or 'images_manifest' not in out
+                    or 'media_ui' not in out or 'base_assets' not in out):
+                raise ValueError(msg)
+            asr_keys = ('roundtrip_bytes', 'bundles_total', 'dependency_edges', 'dag_active_nodes',
+                        'dag_cycles', 'dag_unordered_nodes', 'duplicate_edges',
+                        'missing_dep_sources', 'missing_dep_targets', 'out_dep_mismatches',
+                        'in_dep_mismatches', 'max_transitive_deps', 'max_transitive_bytes',
+                        'templates_total', 'templates_matched', 'bundles_matched',
+                        'template_match_rows', 'source_templates_matched',
+                        'source_bundles_matched', 'source_template_match_rows',
+                        'redacted_bundle_paths', 'redacted_templates',
+                        'redacted_matched_templates', 'redacted_only_matched_templates',
+                        'redacted_matched_bundles', 'redacted_template_match_rows',
+                        'redacted_asset_labels', 'sprites_total', 'atlas_sprites',
+                        'image_sprites', 'static_sprites', 'non_finite_sprites',
+                        'invalid_dim_sprites', 'textures_total', 'atlas_textures',
+                        'image_textures', 'static_textures', 'empty_legacy_atlas_textures',
+                        'invalid_dim_textures', 'fonts_total', 'glyphs_total',
+                        'shaders_total', 'static_shaders', 'base_shaders',
+                        'shader_properties_total', 'static_shader_properties',
+                        'base_shader_properties', 'parity_mismatches')
+            asr = {k: _require_nonneg_int(report, k, msg) for k in asr_keys}
+            for k in asr_keys:
+                _require_nonneg_int(asr_ver, k, msg)
+            alr = _require_nonneg_int_dict(report, 'asset_label_redactions', msg)
+            rp_ref, im_ref = out['resource_paths'], out['images_manifest']
+            mu_ref, ba_ref = out['media_ui'], out['base_assets']
+            if (sum(alr.values()) != asr['redacted_asset_labels']
+                    or asr['parity_mismatches'] != 0
+                    or asr['roundtrip_bytes'] <= 0
+                    or asr['bundles_total'] != out['bundles']
+                    or asr['dag_cycles'] != 0
+                    or asr['dag_unordered_nodes'] != 0
+                    or asr['duplicate_edges'] != 0
+                    or asr['missing_dep_sources'] != 0
+                    or asr['missing_dep_targets'] != 0
+                    or asr['out_dep_mismatches'] != 0
+                    or asr['in_dep_mismatches'] != 0
+                    or asr['dag_active_nodes'] > asr['bundles_total']
+                    or asr['max_transitive_deps'] > asr['bundles_total']
+                    or asr['templates_matched'] + asr['redacted_only_matched_templates']
+                    != asr['source_templates_matched']
+                    or asr['source_templates_matched'] > asr['templates_total']
+                    or asr['bundles_matched'] + asr['redacted_matched_bundles']
+                    != asr['source_bundles_matched']
+                    or asr['source_bundles_matched'] > asr['bundles_total']
+                    or asr['template_match_rows'] + asr['redacted_template_match_rows']
+                    != asr['source_template_match_rows']
+                    or asr['bundles_matched'] > asr['template_match_rows']
+                    or asr['redacted_only_matched_templates'] > asr['redacted_matched_templates']
+                    or asr['atlas_sprites'] + asr['image_sprites'] + asr['static_sprites']
+                    != asr['sprites_total']
+                    or asr['non_finite_sprites'] != 0
+                    or asr['invalid_dim_sprites'] != 0
+                    or asr['atlas_textures'] + asr['image_textures'] + asr['static_textures']
+                    != asr['textures_total']
+                    or asr['invalid_dim_textures'] != 0
+                    or asr['empty_legacy_atlas_textures'] > asr['atlas_textures']
+                    or asr['static_shaders'] + asr['base_shaders'] != asr['shaders_total']
+                    or asr['static_shader_properties'] + asr['base_shader_properties']
+                    != asr['shader_properties_total']
+                    or asr['templates_total'] != rp_ref['templates_total']
+                    or asr['source_templates_matched'] != rp_ref['templates_matched']
+                    or asr['source_bundles_matched'] != rp_ref['bundles_matched']
+                    or asr['source_template_match_rows'] != rp_ref['template_match_rows']
+                    or asr['atlas_sprites'] != mu_ref['sprites']
+                    or asr['atlas_textures'] != mu_ref['atlas_textures']
+                    or asr['image_sprites'] != im_ref['images_sprites']
+                    or asr['image_textures'] != im_ref['images_textures']
+                    or asr['base_shaders'] != ba_ref['shaders']):
+                raise ValueError(msg)
+            out['asset_runtime'] = {**asr, 'asset_label_redactions': alr, 'dll_sha256': dll_sha}
+        master_runtime = DEST / 'master_runtime_summary.json'
+        if master_runtime.exists():
+            report = json.loads(master_runtime.read_text())
+            msg = 'Master runtime catalog/metadata mismatch or errors'
+            mr_verified_path = DEST / 'master_runtime/verified.json'
+            mr_dll_path = DEST / 'master_runtime/MasterRuntime.dll'
+            dll_sha = report.get('dll_sha256') if isinstance(report, dict) else None
+            schema_path = Path(__file__).with_name('offline_server') / 'schema.sql'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('declarations_sha256') != decl.get('declarations_sha256')
+                    or report.get('schema_sha256') != sha(schema_path.read_bytes())
+                    or report.get('errors') != []
+                    or not _is_sha256(dll_sha)
+                    or not mr_verified_path.is_file() or not mr_dll_path.is_file()
+                    or sha(mr_dll_path.read_bytes()) != dll_sha):
+                raise ValueError(msg)
+            mr_ver = json.loads(mr_verified_path.read_text())
+            if not isinstance(mr_ver, dict) or not _strict_json_equal(mr_ver, report):
+                raise ValueError(msg)
+            if ('semantics' not in out or 'api_catalog' not in out or 'all_defaults' not in out):
+                raise ValueError(msg)
+            mr_keys = ('roundtrip_bytes', 'master_tables', 'populated_master_tables',
+                       'master_rows', 'master_bundle_lists', 'populated_master_bundle_lists',
+                       'empty_master_bundle_lists', 'master_tables_without_lists',
+                       'master_bundle_rows', 'relationships', 'historical_relationships',
+                       'inferred_relationships', 'towerenemy_relationships', 'rel_checks',
+                       'rel_mismatches', 'rel_rows', 'rel_target_tables', 'rel_target_ids',
+                       'resolved_links', 'empty_links', 'unresolved_links',
+                       'towerenemy_resolved', 'orphan_links', 'sentinel_links',
+                       'resolved_with_alternates', 'distinct_resolved_ids', 'enum_checks',
+                       'enum_exact_subsets', 'enum_extra_db_codes', 'enum_disjoint',
+                       'enum_mismatches', 'save_tables', 'save_columns', 'save_indexes',
+                       'delta_channels', 'delta_exact', 'delta_plural', 'delta_id_ref',
+                       'delta_save_tables', 'missing_save_tables', 'all_defaults',
+                       'numeric_defaults', 'string_defaults', 'redacted_string_defaults',
+                       'redacted_strings', 'distinct_redactions', 'parity_mismatches')
+            mr = {k: _require_nonneg_int(report, k, msg) for k in mr_keys}
+            for k in mr_keys:
+                _require_nonneg_int(mr_ver, k, msg)
+            rbf = _require_nonneg_int_dict(report, 'redacted_by_field', msg)
+            sm_ref, ac_ref = out['semantics'], out['api_catalog']
+            if (sum(rbf.values()) != mr['redacted_strings']
+                    or mr['parity_mismatches'] != 0
+                    or mr['rel_mismatches'] != 0
+                    or mr['enum_mismatches'] != 0
+                    or mr['missing_save_tables'] != 0
+                    or mr['roundtrip_bytes'] <= 0
+                    or mr['populated_master_bundle_lists'] + mr['empty_master_bundle_lists']
+                    != mr['master_bundle_lists']
+                    or mr['master_bundle_lists'] + mr['master_tables_without_lists']
+                    != mr['master_tables']
+                    or mr['populated_master_tables'] != mr['populated_master_bundle_lists']
+                    or mr['master_rows'] != mr['master_bundle_rows']
+                    or mr['master_rows'] != out['rows']
+                    or mr['master_bundle_lists'] != out['checked']
+                    or mr['historical_relationships'] + mr['inferred_relationships']
+                    != mr['relationships']
+                    or mr['relationships'] != mr['rel_checks']
+                    or mr['towerenemy_relationships'] > mr['relationships']
+                    or mr['resolved_links'] + mr['empty_links'] + mr['unresolved_links']
+                    != mr['rel_rows']
+                    or mr['towerenemy_resolved'] + mr['orphan_links'] + mr['sentinel_links']
+                    != mr['unresolved_links']
+                    or mr['resolved_links'] + mr['towerenemy_resolved']
+                    != mr['resolved_with_alternates']
+                    or mr['enum_exact_subsets'] + mr['enum_extra_db_codes'] + mr['enum_disjoint']
+                    != mr['enum_checks']
+                    or mr['delta_exact'] + mr['delta_plural'] + mr['delta_id_ref']
+                    != mr['delta_channels']
+                    or mr['delta_save_tables'] > mr['save_tables']
+                    or mr['numeric_defaults'] + mr['string_defaults'] != mr['all_defaults']
+                    or mr['redacted_string_defaults'] > mr['string_defaults']
+                    or mr['distinct_redactions'] > mr['redacted_strings']
+                    or mr['all_defaults'] != out['all_defaults']
+                    or mr['numeric_defaults'] != out['numeric_defaults']
+                    or mr['string_defaults'] != out['string_defaults']
+                    or mr['relationships'] != sm_ref['relationships_total']
+                    or mr['unresolved_links'] != sm_ref['unresolved_links_total']
+                    or mr['towerenemy_resolved'] != sm_ref['unresolved_towerenemy_links']
+                    or mr['orphan_links'] != sm_ref['unresolved_orphan_links']
+                    or mr['sentinel_links'] != sm_ref['unresolved_sentinel_links']
+                    or mr['enum_checks'] != sm_ref['enum_column_matches']
+                    or mr['enum_exact_subsets'] != sm_ref['enum_exact_subsets']
+                    or mr['enum_extra_db_codes'] != sm_ref['enum_extra_db_code_matches']
+                    or mr['enum_disjoint'] != sm_ref['enum_disjoint_matches']
+                    or mr['all_defaults'] != sm_ref['gameplay_constants_audited']
+                    or mr['save_tables'] != ac_ref['save_t_tables']
+                    or mr['delta_channels'] != ac_ref['delta_fields_normalized_mapped']
+                    or mr['delta_exact'] != ac_ref['delta_fields_mapped']):
+                raise ValueError(msg)
+            out['master_runtime'] = {**mr, 'redacted_by_field': rbf, 'dll_sha256': dll_sha}
         return out
     finally:
         db.close()

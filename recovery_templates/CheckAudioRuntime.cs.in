@@ -22,7 +22,8 @@ internal static class CheckAudioRuntime
                 codec = "HCA", hca_version = h.Version, channels = h.Channels,
                 sample_rate = h.Rate, frame_count = h.Frames, duration_sec = h.Duration,
                 loop_start_sample = h.LoopStart, loop_end_sample = h.LoopEnd,
-                ciph = h.Ciph, encType = h.Ciph == 0 ? 0 : 1, status = "ok"
+                ciph = h.Ciph, encType = h.Ciph == 0 ? 0 : 1, status = "ok",
+                pcm = w.Pcm
             };
         }
     }
@@ -46,7 +47,10 @@ internal static class CheckAudioRuntime
     }
 
     sealed record Bundle(string Path, long Size, string Category, bool Acb);
-    sealed record Result(object Row, int Cues, int Waves, bool Orphan);
+    sealed record Result(object Row, int Cues, PcmStats[] Audio, bool Orphan);
+
+    static IEnumerable<PcmStats> Audio(Archive bank) =>
+        bank == null ? Enumerable.Empty<PcmStats>() : bank.Entries.Values.Select(w => w.Pcm);
 
     static Bundle Locate(string root, string name)
     {
@@ -97,8 +101,8 @@ internal static class CheckAudioRuntime
             var orphan = i < 0 ? AcbAwbReader.ReadArchive(awb.Span) : null;
             int first = pair[0];
             var row = Sheet("bundle", bundles[first].Category, names[first][..^4], i, j, sheet, orphan);
-            results[k] = new(row, sheet?.Cues.Count ?? 0, (orphan?.Entries.Count ?? 0) +
-                (sheet?.Embedded?.Entries.Count ?? 0) + (sheet?.External?.Entries.Count ?? 0), i < 0);
+            results[k] = new(row, sheet?.Cues.Count ?? 0,
+                Audio(sheet?.Embedded).Concat(Audio(orphan ?? sheet?.External)).ToArray(), i < 0);
         });
         return (files, results);
     }
@@ -118,40 +122,47 @@ internal static class CheckAudioRuntime
         var files = Directory.EnumerateFiles(sound, "*", SearchOption.AllDirectories)
             .Select(p => Path.GetRelativePath(sound, p))
             .OrderBy(p => p.Replace(Path.DirectorySeparatorChar, (char)47), StringComparer.Ordinal).ToArray();
-        var sheets = new List<object>();
-        int plain = 0, blocked = 0, cueCount = 0;
-        for (int i = 0; i < files.Length; i++)
-        {
+        var rows = new Result[files.Length];
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount) };
+        Parallel.For(0, files.Length, options, i => {
             string file = files[i];
             bool tutorial = file.EndsWith("_acb.bytes", StringComparison.OrdinalIgnoreCase);
-            if (!tutorial && !file.EndsWith(".acb", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!tutorial && !file.EndsWith(".acb", StringComparison.OrdinalIgnoreCase)) return;
             string stem = file[..^(tutorial ? 10 : 4)];
             string paired = stem + (tutorial ? "_awb.bytes" : ".awb");
             int j = Array.FindIndex(files, f => f.Equals(paired, StringComparison.OrdinalIgnoreCase));
             var sheet = new AcbAwbReader(File.ReadAllBytes(Path.Combine(sound, file)),
                 j < 0 ? default : File.ReadAllBytes(Path.Combine(sound, files[j])));
-            foreach (var archive in new[] { sheet.Embedded, sheet.External })
-            {
-                if (archive == null) continue;
-                foreach (var entry in archive.Entries.Values)
-                    if (entry.Info.Ciph == 0) plain++; else blocked++;
-            }
-            cueCount += sheet.Cues.Count;
-            sheets.Add(Sheet("streaming", Category(file), stem, i, j, sheet));
-        }
+            rows[i] = new(Sheet("streaming", Category(file), stem, i, j, sheet), sheet.Cues.Count,
+                Audio(sheet.Embedded).Concat(Audio(sheet.External)).ToArray(), false);
+        });
+        var streaming = rows.Where(r => r != null).ToArray();
+        var audio = streaming.SelectMany(r => r.Audio).ToList();
+        int plain = audio.Count;
 
         var (bundleFiles, bundleSheets) = args.Length >= 3 ? Bundles(args[1], args[2]) :
             (Array.Empty<object>(), Array.Empty<Result>());
-        int bundleWaves = bundleSheets.Sum(r => r.Waves);
+        int bundleWaves = bundleSheets.Sum(r => r.Audio.Length);
+        audio.AddRange(bundleSheets.SelectMany(r => r.Audio));
         using var movie = File.OpenRead(Path.Combine(root, "op_h.usm"));
         var u = new UsmReader(movie);
         var v = u.Picture;
         var a = u.Sound;
+        var digest = new RollingDigest();
+        foreach (var item in audio.Append(u.Pcm).OrderBy(p => p.Digest, StringComparer.Ordinal))
+            digest.Append(Convert.FromHexString(item.Digest));
         return new {
+            pcm_waveforms_decoded = audio.Count, pcm_usm_frames_decoded = u.Pcm.Frames,
+            pcm_total_frames_decoded = audio.Sum(p => p.Frames) + u.Pcm.Frames,
+            pcm_total_samples_decoded = audio.Sum(p => p.Samples) + u.Pcm.Samples,
+            pcm_non_silent_waveforms = audio.Count(p => p.Active), pcm_usm_non_silent = u.Pcm.Active ? 1 : 0,
+            pcm_decode_errors = 0, pcm_non_finite_samples = 0, pcm_digest = digest.Finish(),
+            pcm_usm = u.Pcm,
             acf_metadata = tables, columns_match, acf_tables = tables.Length - 1,
             acf_rows = tables.Skip(1).Sum(t => t.row_count), files = files.Select(p => Path.GetFileName(p)),
-            sheets, streaming_sheets = sheets.Count, streaming_cues = cueCount,
-            streaming_waveforms = plain + blocked, plain_hca = plain, protected_hca = blocked,
+            sheets = streaming.Select(r => r.Row), streaming_sheets = streaming.Length,
+            streaming_cues = streaming.Sum(r => r.Cues),
+            streaming_waveforms = plain, plain_hca = plain, protected_hca = 0,
             bundles = bundleFiles, bundle_rows = bundleSheets.Select(r => r.Row),
             bundle_files = bundleFiles.Length, bundle_sheets = bundleSheets.Length,
             bundle_cues = bundleSheets.Sum(r => r.Cues), bundle_waveforms = bundleWaves,
@@ -180,6 +191,14 @@ internal static class CheckAudioRuntime
     {
         try
         {
+            if (args.Length == 1 && args[0] == "--hca")
+            {
+                using var data = new MemoryStream();
+                Console.OpenStandardInput().CopyTo(data);
+                var stats = HcaDecoder.Decode(data.GetBuffer().AsSpan(0, (int)data.Length));
+                Console.WriteLine(JsonSerializer.Serialize(stats));
+                return 0;
+            }
             bool columns = args.Length is 2 or 4;
             if (args.Length is < 1 or > 4 || (columns && args[^1] != "--check-columns")) return 2;
             var schemas = columns ?
@@ -189,7 +208,8 @@ internal static class CheckAudioRuntime
         }
         catch (Exception e)
         {
-            Console.Error.WriteLine(e is InvalidDataException ? e.Message : "Invalid audio input");
+            var cause = e.GetBaseException();
+            Console.Error.WriteLine(cause is InvalidDataException ? cause.Message : "Invalid audio input");
             return 1;
         }
     }

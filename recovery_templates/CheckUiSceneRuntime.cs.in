@@ -1,0 +1,211 @@
+using System.Text;
+using System.Text.Json;
+using static Recovered.Ui.Runtime;
+
+namespace Recovered.Ui;
+
+public sealed class Archive
+{
+    static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+    readonly BinaryReader input;
+    readonly BinaryWriter output;
+
+    Archive(BinaryReader reader) { input = reader; }
+    Archive(BinaryWriter writer) { output = writer; }
+
+    void Field(ref int n)
+    {
+        if (input != null) n = input.ReadInt32(); else output.Write(n);
+    }
+
+    void Field(ref long n)
+    {
+        if (input != null) n = input.ReadInt64(); else output.Write(n);
+    }
+
+    void Field(ref byte n)
+    {
+        if (input != null) n = input.ReadByte(); else output.Write(n);
+    }
+
+    void Field(ref bool value)
+    {
+        byte b = (byte)(value ? 1 : 0);
+        Field(ref b);
+        Require(b < 2);
+        value = b == 1;
+    }
+
+    void Field(ref double n)
+    {
+        if (input != null) n = input.ReadDouble(); else output.Write(n);
+        Require(double.IsFinite(n));
+    }
+
+    void Field(ref string value)
+    {
+        if (input != null)
+        {
+            int size = input.ReadInt32();
+            Require(size >= 0 && size <= 65536 && size <= input.BaseStream.Length - input.BaseStream.Position);
+            value = size == 0 ? "" : Utf8.GetString(input.ReadBytes(size));
+        }
+        else
+        {
+            var bytes = Utf8.GetBytes(value);
+            output.Write(bytes.Length);
+            output.Write(bytes);
+        }
+    }
+
+    void Rows<T>(List<T> rows, int limit, Action<T> visit) where T : new()
+    {
+        int count = rows.Count;
+        Field(ref count);
+        Require(count >= 0 && count <= limit);
+        for (int i = 0; i < count; i++)
+        {
+            if (input != null) rows.Add(new T());
+            visit(rows[i]);
+        }
+    }
+
+    void ObjectRow(ObjectNode n)
+    {
+        Field(ref n.Id); Field(ref n.TransformId); Field(ref n.ActiveSelf);
+        Field(ref n.ComponentCount); Field(ref n.Name);
+    }
+
+    void TransformRow(Placement t)
+    {
+        Field(ref t.Id); Field(ref t.Owner); Field(ref t.ParentId); Field(ref t.IsRect);
+        Field(ref t.X); Field(ref t.Y); Field(ref t.ScaleX); Field(ref t.ScaleY);
+        if (!t.IsRect) return;
+        Field(ref t.MinX); Field(ref t.MinY); Field(ref t.MaxX); Field(ref t.MaxY);
+        Field(ref t.AnchoredX); Field(ref t.AnchoredY); Field(ref t.SizeX); Field(ref t.SizeY);
+        Field(ref t.PivotX); Field(ref t.PivotY);
+    }
+
+    void ComponentRow(Part p)
+    {
+        Field(ref p.Id); Field(ref p.Owner); Field(ref p.Kind); Field(ref p.Class);
+    }
+
+    void UiRow(UiNode u)
+    {
+        Field(ref u.Id); Field(ref u.Owner);
+        byte kind = (byte)u.Kind;
+        Field(ref kind);
+        u.Kind = (UiKind)kind;
+        switch (u.Kind)
+        {
+            case UiKind.Canvas:
+                Field(ref u.RenderMode); Field(ref u.Order); Field(ref u.OverrideSorting);
+                Require(u.RenderMode is >= 0 and <= 2);
+                break;
+            case UiKind.CanvasGroup:
+                Field(ref u.Alpha); Field(ref u.Interactable); Field(ref u.BlocksRaycasts);
+                break;
+            case UiKind.Camera:
+                Field(ref u.Depth); Field(ref u.ClearFlags);
+                break;
+            case UiKind.Animator:
+                Field(ref u.ControllerFile); Field(ref u.Controller);
+                break;
+            default: throw new InvalidDataException();
+        }
+    }
+
+    void ContainerRow(Container c)
+    {
+        Field(ref c.Domain); Field(ref c.Index); Field(ref c.Label);
+        Rows(c.Objects, 150000, ObjectRow);
+        Rows(c.Transforms, c.Objects.Count, TransformRow);
+        Require(c.Transforms.Count == c.Objects.Count);
+        Rows(c.Components, 500000, ComponentRow);
+        Rows(c.Ui, c.Components.Count, UiRow);
+    }
+
+    void EventRow(EventCall e)
+    {
+        Field(ref e.Domain); Field(ref e.Index); Field(ref e.Source); Field(ref e.File); Field(ref e.Target);
+        Field(ref e.Container); Field(ref e.SourceClass); Field(ref e.Field);
+        Field(ref e.TargetClass); Field(ref e.Method); Field(ref e.Status);
+    }
+
+    void Visit(Runtime model)
+    {
+        int magic = 0x31534955;
+        Field(ref magic);
+        Require(magic == 0x31534955);
+        Rows(model.Containers, 1024, ContainerRow);
+        Require(model.Containers.Count > 0);
+        Rows(model.Events, 200000, EventRow);
+    }
+
+    public static Runtime Read(Stream stream)
+    {
+        using var reader = new BinaryReader(stream, Utf8, true);
+        var model = new Runtime();
+        new Archive(reader).Visit(model);
+        Require(stream.Position == stream.Length);
+        return model;
+    }
+
+    public static void Write(Stream stream, Runtime model)
+    {
+        using var writer = new BinaryWriter(stream, Utf8, true);
+        new Archive(writer).Visit(model);
+    }
+}
+
+static class CheckUiSceneRuntime
+{
+    static int Main(string[] args)
+    {
+        try
+        {
+            Require(args.Length == 1 || (args.Length == 2 && args[1] == "--inspect"));
+            using var stream = File.OpenRead(args[0]);
+            Require(stream.Length is > 0 and <= (128 << 20));
+            var model = Archive.Read(stream);
+            var report = model.Run();
+            using var copy = new MemoryStream((int)stream.Length);
+            Archive.Write(copy, model);
+            Require(copy.Length == stream.Length);
+            stream.Position = 0;
+            var block = new byte[65536];
+            int n;
+            while ((n = stream.Read(block)) > 0)
+            {
+                Require(block.AsSpan(0, n).SequenceEqual(copy.GetBuffer().AsSpan(report.roundtrip_bytes, n)));
+                report.roundtrip_bytes += n;
+            }
+            Require(report.roundtrip_bytes == stream.Length);
+            object result = report;
+            if (args.Length == 2)
+            {
+                result = new
+                {
+                    report,
+                    nodes = model.Containers.SelectMany(c => c.Objects.Select(o => new
+                    {
+                        c.Domain, c.Index, o.Id, o.ActiveInHierarchy, o.EffectiveAlpha,
+                        o.EffectiveInteractable, o.EffectiveBlocksRaycasts, o.SortingOrder,
+                        bounds = new[] { o.Bounds.X.Low, o.Bounds.Y.Low, o.Bounds.X.High, o.Bounds.Y.High }
+                    })),
+                    cameras = model.Containers.SelectMany(c => c.Cameras.Select(u => u.Id)),
+                    canvases = model.Containers.SelectMany(c => c.Canvases.Select(u => u.Id)),
+                    reachable = model.Events.Select(e => e.Reachable)
+                };
+            }
+            Console.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { IncludeFields = true }));
+            return 0;
+        }
+        catch (Exception)
+        {
+            Console.Error.WriteLine("Invalid UI archive");
+            return 2;
+        }
+    }
+}
