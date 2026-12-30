@@ -349,6 +349,150 @@ def collect():
                         or bt['total_events'] != out['base_assets']['animation_events']))):
                 raise ValueError(msg)
             out['base_traces'] = {**bt, 'unsupported_attempts': sum(reasons.values())}
+        api_catalog = DEST / 'api_catalog_summary.json'
+        if api_catalog.exists():
+            report = json.loads(api_catalog.read_text())
+            msg = 'API catalog metadata/digest mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('declarations_sha256') != decl.get('declarations_sha256')
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            ac_keys = ('api_types', 'api_fields_total', 'api_fields_direct',
+                       'api_fields_inferred', 'api_fields_unresolved', 'api_fields_typed',
+                       'player_state_types', 'player_state_fields_total',
+                       'player_state_fields_direct', 'player_state_fields_inferred',
+                       'player_state_fields_unresolved', 'player_state_fields_typed',
+                       'request_types', 'response_types', 'connection_types', 'paired_stems',
+                       'request_response_stems', 'total_endpoint_literals', 'gameplay_endpoints',
+                       'linked_gameplay_endpoints', 'linked_dto_endpoints',
+                       'linked_connection_endpoints', 'linked_controller_only_endpoints',
+                       'literal_only_gameplay_endpoints', 'non_gameplay_literals',
+                       'save_t_tables', 'delta_fields_total', 'delta_fields_mapped',
+                       'delta_distinct_fields_total', 'delta_distinct_fields_mapped')
+            ac = {k: _require_nonneg_int(report, k, msg) for k in ac_keys}
+            if (ac['api_fields_direct'] + ac['api_fields_inferred'] != ac['api_fields_typed']
+                    or ac['api_fields_typed'] + ac['api_fields_unresolved'] != ac['api_fields_total']
+                    or ac['player_state_fields_direct'] + ac['player_state_fields_inferred']
+                    != ac['player_state_fields_typed']
+                    or ac['player_state_fields_typed'] + ac['player_state_fields_unresolved']
+                    != ac['player_state_fields_total']
+                    or ac['request_response_stems'] > ac['paired_stems']
+                    or ac['request_response_stems'] > ac['request_types']
+                    or ac['request_response_stems'] > ac['response_types']
+                    or ac['paired_stems'] > ac['request_types'] + ac['response_types'] + ac['connection_types']
+                    or ac['gameplay_endpoints'] + ac['non_gameplay_literals'] != ac['total_endpoint_literals']
+                    or ac['linked_dto_endpoints'] + ac['linked_connection_endpoints']
+                    + ac['linked_controller_only_endpoints'] != ac['linked_gameplay_endpoints']
+                    or ac['linked_gameplay_endpoints'] + ac['literal_only_gameplay_endpoints']
+                    != ac['gameplay_endpoints']
+                    or ac['delta_fields_mapped'] > ac['delta_fields_total']
+                    or ac['delta_distinct_fields_mapped'] > ac['delta_distinct_fields_total']
+                    or ac['delta_distinct_fields_total'] > ac['delta_fields_total']
+                    or ac['delta_distinct_fields_mapped'] > ac['delta_fields_mapped']):
+                raise ValueError(msg)
+            out['api_catalog'] = ac
+        semantics = DEST / 'semantics_summary.json'
+        if semantics.exists():
+            report = json.loads(semantics.read_text())
+            msg = 'Semantics metadata/digest mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('declarations_sha256') != decl.get('declarations_sha256')
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            sm_keys = ('sync_define_fields', 'sync_define_properties', 'sync_define_methods',
+                       'sync_define_typed', 'sync_define_defaults_matched', 'sync_define_families',
+                       'sync_define_runtime_known', 'sync_define_names_redacted',
+                       'sync_define_families_with_redactions', 'populated_enums', 'enums_audited',
+                       'master_tables_scanned', 'master_integer_columns_scanned',
+                       'enum_column_matches', 'enum_unique_columns', 'enum_exact_subsets',
+                       'enum_extra_db_code_matches', 'enum_disjoint_matches',
+                       'relationships_total', 'unresolved_links_total',
+                       'unresolved_resolved_alternate_table', 'unresolved_towerenemy_links',
+                       'unresolved_orphan_links', 'unresolved_sentinel_links',
+                       'gameplay_constants_audited')
+            sm = {k: _require_nonneg_int(report, k, msg) for k in sm_keys}
+            if (sm['sync_define_runtime_known'] != 0
+                    or sm['sync_define_typed'] > sm['sync_define_fields']
+                    or sm['sync_define_defaults_matched'] > sm['sync_define_fields']
+                    or sm['sync_define_names_redacted'] > sm['sync_define_fields']
+                    or sm['sync_define_families_with_redactions'] > sm['sync_define_families']
+                    or sm['enums_audited'] > sm['populated_enums']
+                    or sm['enum_unique_columns'] > sm['enum_column_matches']
+                    or sm['enum_unique_columns'] > sm['master_integer_columns_scanned']
+                    or sm['enum_exact_subsets'] + sm['enum_extra_db_code_matches']
+                    + sm['enum_disjoint_matches'] != sm['enum_column_matches']
+                    or sm['unresolved_towerenemy_links'] > sm['unresolved_resolved_alternate_table']
+                    or sm['unresolved_resolved_alternate_table'] + sm['unresolved_orphan_links']
+                    + sm['unresolved_sentinel_links'] != sm['unresolved_links_total']
+                    or ('all_defaults' in out and sm['gameplay_constants_audited'] != out['all_defaults'])):
+                raise ValueError(msg)
+            out['semantics'] = sm
+        ui_wiring = DEST / 'ui_wiring_summary.json'
+        if ui_wiring.exists():
+            report = json.loads(ui_wiring.read_text())
+            msg = 'UI wiring catalog/metadata mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            uw_keys = ('total_decoded_components', 'scene_decoded_components',
+                       'prefab_decoded_components', 'base_decoded_components',
+                       'persistent_event_calls', 'persistent_direct_calls',
+                       'persistent_inherited_only_calls', 'persistent_resolved_calls',
+                       'persistent_null_target_calls', 'persistent_unmatched_non_null_calls',
+                       'persistent_edges_stored', 'persistent_edges_filtered',
+                       'controller_graph_rows', 'controller_graph_filtered_rows',
+                       'controller_graph_filtered_calls', 'distinct_source_classes',
+                       'distinct_target_classes', 'total_anim_controllers',
+                       'total_anim_events', 'anim_methods_filtered',
+                       'gametext_setter_total', 'gametext_setters_stored',
+                       'gametext_setters_filtered', 'gametext_setters_filtered_containers',
+                       'gametext_setter_with_guid', 'gametext_setter_with_content',
+                       'gametext_setter_gt_matches', 'scene_links_total',
+                       'shared_classes_total', 'single_domain_classes',
+                       'shared_classes_all_three', 'shared_classes_two_or_more')
+            uw = {k: _require_nonneg_int(report, k, msg) for k in uw_keys}
+            if (uw['scene_decoded_components'] + uw['prefab_decoded_components']
+                    + uw['base_decoded_components'] != uw['total_decoded_components']
+                    or uw['scene_decoded_components'] != out['decoded']
+                    or uw['scene_links_total'] != out['links']
+                    or uw['persistent_direct_calls'] + uw['persistent_inherited_only_calls']
+                    != uw['persistent_resolved_calls']
+                    or uw['persistent_resolved_calls'] + uw['persistent_null_target_calls']
+                    + uw['persistent_unmatched_non_null_calls'] != uw['persistent_event_calls']
+                    or uw['persistent_edges_stored'] + uw['persistent_edges_filtered']
+                    != uw['persistent_event_calls']
+                    or uw['gametext_setters_stored'] + uw['gametext_setters_filtered']
+                    != uw['gametext_setter_total']
+                    or uw['gametext_setters_filtered_containers'] > uw['gametext_setters_filtered']
+                    or uw['gametext_setter_with_guid'] > uw['gametext_setter_total']
+                    or uw['gametext_setter_with_content'] > uw['gametext_setter_total']
+                    or uw['gametext_setter_gt_matches'] > uw['gametext_setter_with_guid']
+                    or uw['single_domain_classes'] + uw['shared_classes_two_or_more']
+                    != uw['shared_classes_total']
+                    or not (uw['shared_classes_all_three'] <= uw['shared_classes_two_or_more']
+                            <= uw['shared_classes_total'])
+                    or ('prefab_recovery' in out
+                        and uw['prefab_decoded_components'] != out['prefab_recovery']['decoded'])
+                    or ('base_assets' in out
+                        and uw['base_decoded_components'] != out['base_assets']['decoded'])
+                    or ('media_ui' in out and 'base_assets' in out
+                        and uw['total_anim_controllers']
+                        != out['media_ui']['total_controllers_recovered'] + out['base_assets']['controllers'])
+                    or ('battle_traces' in out and 'ui_traces' in out and 'base_traces' in out
+                        and uw['total_anim_events']
+                        != out['battle_traces']['events'] + out['ui_traces']['total_events']
+                        + out['base_traces']['total_events'])):
+                raise ValueError(msg)
+            out['ui_wiring'] = uw
         return out
     finally:
         db.close()
