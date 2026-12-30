@@ -1,6 +1,6 @@
 # DMM 4.6.4 recovery progress
 
-Snapshot from December 29, 2026 (Decomp Expansion Pass 8). Counts refer to the local Windows build. The bundle denominator excludes the base player files and duplicate Android assets. The [previous audit](.local/dmm/reports/progress_and_recomp_audit.md) predates the custom client and this pass. [Measured counts](.local/dmm/recovery/progress.json) are separate from estimates of overall work.
+Snapshot from December 29, 2026 (Decomp Expansion Pass 8). Counts refer to the local Windows build. The bundle denominator excludes the base player files and duplicate Android assets. See the [Pass 8 progress and recompilation audit](progress_and_recomp_audit.md) for the scoring model. The generated counts in `.local/dmm/recovery/progress.json` stay local.
 
 **0 / 82,515 (0%) original verified native method bodies.** The figures below measure serialized data, declaration matches and independently reconstructed behavior. None establish recovery of original instructions.
 
@@ -41,7 +41,7 @@ Snapshot from December 29, 2026 (Decomp Expansion Pass 8). Counts refer to the l
 | Unresolved master-DB links resolved to alternate `m_towerenemy.id` | 527 / 581 | 90.71% |
 | Unified decoded components (scenes + prefabs + base player files) | 339,408 | — |
 | Unified persistent `UnityEvent` calls matched on target or base class | 81,392 / 89,066 | 91.38% |
-| `GameTextSetter` components audited verbatim (`content`/`textGuid` omitted) | 71,926 | — |
+| `GameTextSetter` components audited for flags only (`content`/`textGuid` omitted) | 71,926 | — |
 | Original verified native method bodies | 0 / 82,515 | 0% |
 
 ### Scene callbacks
@@ -81,11 +81,11 @@ $py = '.\.local\venv\Scripts\python.exe'
 
 The SQLite tables `windows` and `android` use half-open RVA and virtual-address ranges respectively. `android.profile` joins to `frames.id`. Each frame row stores the relative program counter, canonical frame address register and offset, then saved-register rules. `exceptions.function_va` joins to `android.start_va`. The `targets` table holds declarations only. The earlier readiness estimates below remain unchanged.
 
-### Track 1 — Declarations
+### Declarations
 
 The [readable export](.local/dmm/recovery/declarations.txt) lists 10,989 types and 73,079 methods after exclusions for selected third-party, protection and payment namespaces. Percentages use full assembly denominators. The [declaration report](.local/dmm/recovery/declarations.json) records 38,225 named fields and 65,365 fully named signatures, including 64,654 direct matches and 711 additional signatures from inference. [Evidence](.local/dmm/recovery/field_evidence.csv) from all-assembly enums and auto-properties, compiler-generated `<>4__this` closure/state-machine references, `<>1__state`, `'closure cache'`, `'closure display'`, `'async builder'`, `'closure delegate'` (`<>9__*` matched against non-generic `MulticastDelegate.Invoke`), unique member-matching `'property field'`, `'ctor param field'`, `'method param field'`, `'getter field'`, and `'self field'` rules guarded by non-generic `byval_owner`, IL2CPP events, defaults, and top-level plus nested serialized layouts yielded 6,842 inferred type indices (`+1,553` over Pass 6), 0 ambiguous indices, and 0 excluded-type leaks in `field_evidence.csv` or `declarations.txt`. All 5,289 Pass 6 accepted indices were preserved unchanged. A tilde marks inference. Unresolved indices remain visible as `Type#` values.
 
-### Track 2 — State access and defaults
+### State access and defaults
 
 [recover_gameplay.py](recover_gameplay.py) matches each property to its compiler-generated backing field and requires the same compiler attribute on every accessor. It checks method ownership, special-name flags, instance scope, argument counts and getter/setter type agreement. The raw v31 field and return indices differ on this build. The extractor infers field variants from consecutive field indices following a byval or return index, stopping at gaps or new type or return indices. It requires that inferred index to match the getter. This grouping remains an inference.
 
@@ -97,7 +97,7 @@ The [C# reconstruction](.local/dmm/recovery/gameplay/Accessors.cs) has 2,344 get
 
 The [2,525 stored defaults](.local/dmm/recovery/gameplay/constants.csv) comprise 595 numeric values (including Boolean and Char) and 1,930 strings. The gameplay domain accounts for 209 numeric values, including BattleCharacter.kBattleMaxOrderPosition (1000) and BattleCharaWeaknessParam.kMaxLvLimit (8). Of these, 197 match the `k[A-Z]` convention, including all 196 legacy entries and one Char. Their arithmetic, ordering and runtime application still require independent verification.
 
-### Track 3 — Media and UI
+### Media and UI
 
 The [catalog-checked summary](.local/dmm/recovery/media_ui_summary.json) covers 27 static bundles, including font, shader, text and animation descriptors. The [atlas index](.local/dmm/recovery/atlases.sqlite3) contains 104,433 sprites and 6,029 texture records across 6,029 atlas bundles. These are sprite geometry and texture metadata. The scan found no separate Unity `SpriteAtlas` objects.
 
@@ -157,33 +157,9 @@ dotnet .local/dmm/recovery/gameplay/Gameplay.dll
 - The [verification log](.local/dmm/recovery/csharp/verified.json) covers 261 populated lists and three empty lists. Three of the 267 master bundles have no DataList. The new readers and writers reproduced 165,878,580 bytes across 1,444,743 rows, including row counts and padding. This excludes container headers and 13 separate game-text rows. These readers are independently generated code. The game executable and gameplay methods have not been rebuilt.
 - Separately, [battle_calibration.py](battle_calibration.py) and [calibration_observations.json](.local/dmm/reports/calibration_observations.json) provide a clean-room workbench comparing candidate damage and Tower formulas against manually observed live battles with strict provenance separation (`observed`, `db_confirmed`, `jp_wiki_documented`, `inferred`). This workbench leaves `client/battle_sim.js` untouched and receives **zero** native execution or native rebuild credit.
 
-## Estimates using the previous audit weights
+## Recovery estimates
 
-These estimates are judgment calls for comparing milestones. They do not measure elapsed effort, remaining time or the fraction of a game executable produced.
-
-| Track | Earlier | Previous pass | Current | Basis |
-|---|---:|---:|---:|---|
-| Files and assets understood (A) | 58.47% | 74.67% | 77.37% | Typed API/DTO catalog (`3,422/5,585` API & `744/846` state fields, `102/341` gameplay endpoints linked: `57` DTO + `44` connection + `1` controller-only, `46/753` delta occurrences / `20/163` distinct names), `SyncDefineData` (`1,070/1,084` typed, `0` fabricated runtime values), `527/581` unresolved master links matched to `m_towerenemy.id`, `78` game enum × DB column audits (`56` unique columns), and unified `339,408`-component / `89,066`-event / `71,926`-`GameTextSetter` wiring audit |
-| Readiness for a native rebuild (C2) | 9.23% | 9.87% | 9.87% | Held unchanged; original native method bodies remain at 0 / 82,515 (0%) |
-
-For reproducibility, let `s = 152110 / 152676`, `f_base = 30185 / 54874`, and `f = 38225 / 54874`. Starting from `68.29%`, the calculation is `68.29 + 2.00 × (0.95 − 0.85) + 6.00 × (0.78 − 0.60) + 5.50 × (0.90 − 0.85) × s + 4.60 × (0.95 − 0.80) + 5.75 × (0.93 − 0.25) + 4.60 × (0.95 − 0.70) + 2.30 × (0.95 − 0.85) + 6.66 × .20 × (f − f_base) + 6.29 × (0.75 − 0.6236) + 3.70 × (0.35 − 0.20) = 68.29 + 0.2000 + 1.0800 + 0.273981 + 0.6900 + 3.9100 + 1.1500 + 0.2300 + 0.195161 + 0.795056 + 0.5550 ≈ 77.369198`, rounded to `77.37%` (`+2.70%` over Pass 7's `74.665161%`: `+1.0800` on `A2.2c`, `+0.273981` on `A3.3c`, `+0.795056` on `A5.5c`, and `+0.5550` on `A5.5e`). Weights are points out of 100.
-
-| Prior item | Weight | Old fraction | Previous pass | Current fraction and rationale |
-|---|---:|---:|---:|---|
-| A1.1c | 2.00 | .85 | .95 | .95 (unchanged; full 57,040-bundle semantic manifest with 29,918 deterministically linked bundles, 35,338 verified master-DB links, 535 code-literal matches, and honest `audited_by` flags; 27,122 bundles remain unlinked by design) |
-| A2.2c | 6.00 | .60 | .60 | .78 (+1.0800 pts; 527 / 581 unresolved master-DB links classified to `m_towerenemy.id`, 54 orphans isolated, and 78 game-only name-matched enum × master-table column audits across 56 unique columns in 261 tables) |
-| A3.3c | 5.50 | .05 | .85 × s | .90 × s (+0.273981 pts; unified 339,408 decoded components, 81,392 / 89,066 persistent event calls matched, 174,782 scene links, and 71,926 `GameTextSetter` flags; runtime wiring still pending) |
-| A4.4b | 4.60 | .80 | .95 | .95 (unchanged; all 33,959 `images/` bundles audited: 61,385 sprites & 34,339 header-only textures with 0 parity mismatches and 0 game scripts alongside 6,029 atlases; pixel decoding/rendering remain outside static metadata) |
-| A4.4d | 5.75 | .10 | .93 | .93 (unchanged; all 233 base AnimatorControllers traced alongside 14,197 catalog controllers = 14,430 total, plus 161,963 prefab components; curve/blend evaluation & rendering remain outstanding) |
-| A4.4e | 4.60 | .28 | .95 | .95 (unchanged; all 2,865 `sounds/` bundles, 66 `StreamingAssets/Sound/` files, `sound.acf`, 19,472 unencrypted HCA headers, `op_h.usm`, and 665/667 master-DB crosswalk audited; runtime mixer pitch/shortening and missing `bgm_taizai_battle` remain) |
-| A4.4f | 2.30 | .02 | .95 | .95 (unchanged; all 27 static bundles decoded alongside full object tables; 13 opaque game-text values left untouched) |
-| A5.5a | 6.66 | .70 | .70 + .20 × f | .70 + .20 × f (unchanged; 38,225 named fields, 65,365 named signatures, 6,842 inferred indices, 0 excluded leaks, 4,398 accessors and 2,525 defaults) |
-| A5.5c | 6.29 | .6236 | .6236 | .75 (+0.795056 pts; typed 3,422 / 5,585 API fields & 744 / 846 player-state fields, 286 paired stems, 102 / 341 gameplay endpoints linked deterministically [57 DTO + 44 connection + 1 controller-only], and 46 / 753 delta occurrences [20 / 163 distinct names] mapped; live wire codec out of scope) |
-| A5.5e | 3.70 | .20 | .20 | .35 (+0.5550 pts; 1,070 / 1,084 `SyncDefineData` fields typed across 106 families with 1,084 default keys matched and 2,525 gameplay defaults cross-checked; 0 server runtime values known) |
-| C2.1 | 5.00 | .90 | .90 + .05 × f_prev | Held at Pass 4 baseline (`f = 32,659 / 54,874`; 9.87% C2 total unchanged; declarations & metadata are not native bodies) |
-| C2.3 | 5.00 | .85 | .95 | .95 (unchanged; compiled master data round trip, runtime constants & text incomplete) |
-
-The custom browser client, simulated battle logic, clean-room calibration workbench and Python audio bridge receive no native execution credit. The method count is a declaration denominator. Some declarations may be abstract or share an implementation. There is no verified count of unique native functions.
+Pass 7 reached **74.67%** on Track A. Pass 8 reached **77.37%** (+2.70 percentage points). Native rebuild readiness stayed at **9.87%** on Track C2. The [audit](progress_and_recomp_audit.md) gives the weights, baseline, changes and remaining blockers.
 
 ## Reproduce
 

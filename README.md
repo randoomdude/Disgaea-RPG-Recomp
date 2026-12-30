@@ -4,7 +4,13 @@
 
 ## Project progress
 
-Snapshot as of December 29, 2026. This project tracks two separate efforts: a playable offline server + custom Windows client (**Phases 1–5 complete**) and a Windows DMM 4.6.4 reverse-engineering / recovery audit (see [RECOVERY.md](RECOVERY.md)).
+**Pass 8 · December 29, 2026 · DMM 4.6.4**
+
+Files and assets understood rose from **74.67%** in Pass 7 to **77.37%** in Pass 8 (+2.70 percentage points). The largest gains came from interpreting master data and mapping API fields. Native rebuild readiness remains **9.87%**, with **0 / 82,515** original method bodies verified.
+
+[Progress and recompilation audit](progress_and_recomp_audit.md) · [Measured coverage and reproduction steps](RECOVERY.md)
+
+A **phase** delivers playable features, a **pass** records a round of recovery research, and a **track** measures one goal across rounds. The percentages use separate rubrics. Completing the planned offline features does not establish parity with the original game.
 
 ### Playable offline server & Windows client (Phases 1–5 complete)
 
@@ -17,7 +23,7 @@ Snapshot as of December 29, 2026. This project tracks two separate efforts: a pl
 | **Phase 4 — Character Progression & Town Facilities** | Complete | 4-tab Roster progression (`progression_ui.js`: Train/Rebirth, Awakening/NE Retrofit, Mana/Weapon Mastery, Skill Loadout/Leveling), 7-tab Town hub (`town_ui.js`: Presents, Rosen Queen Shop, Gear & Innocents Workshop, Hospital, Dark Assembly, Home Customization, Codex), and 3-tab Story Viewer (Stage Stories, Character Stories, Memories) |
 | **Phase 5 — Endgame Modes & Battle Hub** | Complete | 4-mode Battle Hub (`endgame_ui.js`: Stages, Campaign & Dark Gates browser across 593 episodes / 20,876 stages with Gate Key unlocks, 140-floor Overlord's Tower, 100-floor Item World with Resident Innocents & Item General/King/God Boss Chests), unified session Resume & Quick Preview across `battle_type` 1/2/3 |
 
-Verified checks: **453 / 453** Python tests (29 modules) and **152 / 152** JavaScript tests (6 suites) passing; `0` external `http(s)://` literals and `0` `innerHTML` in `client/`; `MasterData` startup ~`0.13s`.
+Verified checks: **453 / 453** Python tests (29 modules) and **152 / 152** JavaScript tests (6 files, Node 22) passing; `0` external `http(s)://` literals and `0` `innerHTML` in `client/`; `MasterData` startup ~`0.13s`.
 
 ## Screenshots
 
@@ -38,15 +44,6 @@ Captured in **SVG placeholder fallback mode** (`assets_available: false`) so no 
 | Town — Dark Assembly | Story Viewer |
 | --- | --- |
 | ![Town Dark Assembly](docs/screenshots/town.png) | ![Story Viewer](docs/screenshots/story.png) |
-
-### DMM 4.6.4 reverse-engineering & recovery audit
-
-See [RECOVERY.md](RECOVERY.md) for methodology, weighted calculations, and exact denominators.
-
-| Track | Estimate | Key verified counts |
-| --- | ---: | --- |
-| **Files & assets understood (A)** | **77.37%** | `57,040 / 57,040` UnityFS bundles & semantic manifest (`29,918` deterministically linked, `35,338` entity links), `33,959 / 33,959` `images/` bundles audited (`61,385` sprites, `34,339` textures, `0` parity mismatches, `0` game scripts), `14,430 / 14,430` AnimatorControllers indexed & traced (`428,882` events), `339,408` unified decoded components (`81,392 / 89,066` persistent events matched, `71,926` `GameTextSetter` flags audited verbatim), `3,422 / 5,585` API & `744 / 846` player-state DTO fields typed (`102 / 341` gameplay endpoints linked: `57` DTO + `44` connection + `1` controller-only, `46 / 753` delta occurrences / `20 / 163` distinct names mapped), `1,070 / 1,084` `SyncDefineData` fields typed (`0` fabricated runtime values), `527 / 581` unresolved master links matched to `m_towerenemy.id`, `78` game enum × DB column audits (`56` unique columns), `6,029 / 6,029` atlases / `104,433` sprites (`100%`), `2,865 / 2,865` `sounds/` bundles, `66` `StreamingAssets/Sound/` files, `19,472 / 19,472` unencrypted HCA waveforms (`ciph=0`), `op_h.usm`, `665 / 667` master-DB audio `(table, column, name)` references matched (`99.70%`), `264 / 264` master DataList payloads rebuilt & round-tripped in C# (`100%`), `65,365 / 82,515` named signatures (`79.22%`), `38,225 / 54,874` named fields (`69.66%`, `6,842` inferred indices, `0` excluded leaks), `4,398` auto-accessors, `2,525` stored defaults |
-| **Native rebuild readiness (C2)** | **9.87%** | **`0 / 82,515 (0%)` original verified native method bodies** — offline battle, progression, and Item World mechanics are clean-room/empirical models grounded in master data and live observations, not recovered original binary code |
 
 ## Search the offline copy
 
@@ -112,7 +109,7 @@ See the [inspection notes](INSPECTION.md) for earlier live checks on LDPlayer 11
 | `metadata_extract.py` | Full IL2CPP v31 type/enum/API/player-state SQLite & JSON extractor plus 267-bundle crosswalk |
 | `offline_server/`, `StartOfflineServer.cmd` | Phases 1–5 stdlib-only local JSON-RPC server (147 routes), `save.sqlite3` store (schema v1), gacha, progression, town, battle & endgame engines (`endgame.py`, `progression.py`), `/admin` dashboard, PNG asset bridge, `/client/api/*` (incl. `battle/payload`, `campaigns`, `episode/<id>`, `gates`, town & progression views), Edge launcher, and CRIWARE audio pipeline (`cri_formats.py`, `audio.py`, `battle_payload.py`, `audio_probe.py`) |
 | `client/`, `LaunchDisgaeaOffline.cmd` | Custom zero-dependency Windows desktop client (Edge `--app` window) with 7 screens, interactive `p3.5` turn-based battle engine (`battle_sim.js`, `battle_effects.js`, `battle_ai.js`, `battle_ui.js`), `progression_ui.js`, `town_ui.js`, `endgame_ui.js`, and Web Audio engine (`audio.js`) |
-| `tests/js/` | Node test suites (`node --test "tests/js/*.test.mjs"`) for `battle_sim`, `battle_effects`/`battle_ai`, `audio_engine`, `progression_ui`, `town_ui`, and `endgame_ui` |
+| `tests/js/` | Node 22 test suites (`node --test "tests/js/*.test.mjs"`) for `battle_sim`, `battle_effects`/`battle_ai`, `audio_engine`, `progression_ui`, `town_ui`, and `endgame_ui` |
 | `battle_calibration.py`, `test_battle_calibration.py` | Clean-room damage and Tower formula comparison workbench against live battle observations with strict provenance tracking |
 | `asset_index.py`, `recover_*.py`, `battle_programs.py`, `battle_trace.py`, `ui_trace.py`, `base_trace.py`, `native_ranges.py`, `recovery_progress.py` | DMM 4.6.4 bundle/atlas/UI/battle-controller indexers, prefab decoding & UI/base controller tracing, exhaustive `images/` audit & 57,040-bundle manifest, typed API/DTO catalog (`recover_api_catalog.py`), `SyncDefineData`/enum/link semantics (`recover_semantics.py`), unified UI wiring & `GameTextSetter` audit (`recover_ui_wiring.py`), base player asset & CRIWARE audio/video audits, IL2CPP declaration/model/accessor/scene recovery, native binary range audit, and progress tracker |
 | `test_phase5_endgame.py`, `test_phase5_campaigns.py` | Phase 5 Tower, Item World, Dark Gate unlock, Campaign/Episode/Gates API, and town level-up sync tests |
