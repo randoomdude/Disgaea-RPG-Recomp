@@ -467,7 +467,7 @@ class ProgressTests(unittest.TestCase):
             scenes_db = sqlite3.connect(base / 'scenes.sqlite3')
             try:
                 scenes_db.executescript("""
-                    CREATE TABLE scenes(scene, path);
+                    CREATE TABLE scenes(scene, path, digest);
                     CREATE TABLE components(scene, id, assembly, class, status);
                     CREATE TABLE links(id);
                     CREATE TABLE events(scene, source, field, file_id, target_class, method);
@@ -514,8 +514,19 @@ class ProgressTests(unittest.TestCase):
                          traced_default_entries=0, traced_trigger_paths=0, dispatched_calls=0,
                          unsupported_reasons={'zero-length clip': 1})
             decl_sha = sha(b'declarations')
+            evidence_bytes = b'index,candidate,accepted\n'
+            (base / 'field_evidence.csv').write_bytes(evidence_bytes)
+            evidence_sha = sha(evidence_bytes)
+            schema_sha = sha((Path(__file__).with_name('offline_server') / 'schema.sql').read_bytes())
+            (base / 'gameplay').mkdir(exist_ok=True)
+            constants_bytes = b'owner,field,type,value\n'
+            (base / 'gameplay/constants.csv').write_bytes(constants_bytes)
+            constants_sha = sha(constants_bytes)
+            manifest_summary_sha = sha(json.dumps(im_ok).encode('utf-8'))
+            scenes_sha = sha(b'[]')
             ac_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
-                         declarations_sha256=decl_sha, errors=[], api_types=2,
+                         declarations_sha256=decl_sha, evidence_sha256=evidence_sha,
+                         schema_sha256=schema_sha, errors=[], api_types=2,
                          api_fields_total=4, api_fields_direct=1, api_fields_inferred=2,
                          api_fields_unresolved=1, api_fields_typed=3, player_state_types=1,
                          player_state_fields_total=2, player_state_fields_direct=0,
@@ -527,7 +538,9 @@ class ProgressTests(unittest.TestCase):
                          linked_connection_endpoints=1, linked_controller_only_endpoints=0,
                          literal_only_gameplay_endpoints=1, non_gameplay_literals=1,
                          save_t_tables=1, delta_fields_total=2, delta_fields_mapped=1,
-                         delta_distinct_fields_total=2, delta_distinct_fields_mapped=1)
+                         delta_fields_normalized_mapped=1, delta_fields_wrapper=1,
+                         delta_distinct_fields_total=2, delta_distinct_fields_mapped=1,
+                         delta_distinct_fields_normalized_mapped=1)
             sm_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
                          declarations_sha256=decl_sha, errors=[], sync_define_fields=2,
                          sync_define_properties=2, sync_define_methods=2, sync_define_typed=2,
@@ -557,6 +570,52 @@ class ProgressTests(unittest.TestCase):
                          gametext_setter_with_content=1, gametext_setter_gt_matches=0,
                          scene_links_total=0, shared_classes_total=2, single_domain_classes=1,
                          shared_classes_all_three=1, shared_classes_two_or_more=1)
+            sg_dir = base / 'scene_graph'
+            sg_dir.mkdir()
+            sg_dll = b'synthetic-scene-graph-dll'
+            (sg_dir / 'SceneGraph.dll').write_bytes(sg_dll)
+            sg_dll_sha = sha(sg_dll)
+            sg_ver_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                             dll_sha256=sg_dll_sha, roundtrip_bytes=128, scenes=0,
+                             game_objects=0, transforms=0, rect_transforms=0, roots=0,
+                             max_depth=0, components=0, monobehaviours=0, externals=0)
+            (sg_dir / 'verified.json').write_text(json.dumps(sg_ver_ok))
+            sg_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                         scenes_sha256=scenes_sha, errors=0,
+                         scenes=0, total_objects=0, unique_object_types=0, game_objects=0,
+                         transforms=0, rect_transforms=0, components=0, roots=0, max_depth=0,
+                         monobehaviours=0, decoded_monobehaviours=0, external_entries=0,
+                         redacted_game_objects=0, redacted_mb_classes=0, redacted_mb_assemblies=0,
+                         redacted_scene_paths=0, redacted_external_paths=0, read_errors=0,
+                         parent_child_mismatches=0, cycles=0, component_backref_mismatches=0,
+                         monobehaviour_parity_mismatches=0, csharp_roundtrip_bytes=128,
+                         csharp_verified_scenes=0, csharp_verified_nodes=0,
+                         csharp_verified_components=0, csharp_dll_sha256=sg_dll_sha,
+                         ui_nodes=dict(Canvas=0, CanvasGroup=0, Camera=0, Animator=0, total=0))
+            rp_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                         constants_sha256=constants_sha,
+                         manifest_summary_sha256=manifest_summary_sha, errors=[],
+                         templates_total=2, resource_path_templates=2, other_path_templates=0,
+                         templates_filtered=0, templates_matched=1, templates_unmatched=1,
+                         templates_parameterized=1, templates_literal=1, bundles_total=57040,
+                         bundles_matched=2, bundles_already_manifest_linked=1,
+                         bundles_newly_attributed=1, combined_attributed_bundles=2,
+                         template_match_rows=2, template_entity_links=1, template_entity_bundles=1)
+            pb_dir = base / 'protocol'
+            pb_dir.mkdir()
+            pb_dll = b'synthetic-protocol-dll'
+            (pb_dir / 'Protocol.dll').write_bytes(pb_dll)
+            pb_dll_sha = sha(pb_dll)
+            pb_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                         declarations_sha256=decl_sha, errors=[], dll_sha256=pb_dll_sha,
+                         api_classes=2, player_state_classes=1, sync_define_classes=1,
+                         total_classes=4, compiler_generated_skipped=0, total_fields=5,
+                         typed_fields=3, scalar_string_fields=2, dto_ref_fields=1,
+                         opaque_json_fields=2, sync_define_fields_emitted=2,
+                         sync_define_redacted_omitted=0, sync_define_filtered_omitted=0,
+                         roundtrip_verified_classes=4, roundtrip_verified_fields=5,
+                         roundtrip_verified_dto_refs=1, roundtrip_verified_opaque=2,
+                         json_property_names_verified=5)
             defaults = (
                 ('ui_trace_summary.json', ui_ok, 'UI trace catalog/metadata mismatch or errors'),
                 ('prefab_summary.json', prefab_ok, 'Prefab recovery catalog/metadata mismatch or errors'),
@@ -567,6 +626,9 @@ class ProgressTests(unittest.TestCase):
                 ('api_catalog_summary.json', ac_ok, 'API catalog metadata/digest mismatch or errors'),
                 ('semantics_summary.json', sm_ok, 'Semantics metadata/digest mismatch or errors'),
                 ('ui_wiring_summary.json', uw_ok, 'UI wiring catalog/metadata mismatch or errors'),
+                ('scene_graph_summary.json', sg_ok, 'Scene graph catalog/metadata mismatch or errors'),
+                ('resource_paths_summary.json', rp_ok, 'Resource paths catalog/metadata mismatch or errors'),
+                ('protocol/verified.json', pb_ok, 'Protocol build metadata/digest mismatch or errors'),
             )
             with patch('recovery_progress.DEST', base), patch('recovery_progress.OUT', base), \
                     patch('recovery_progress.callback_map',
@@ -599,12 +661,16 @@ class ProgressTests(unittest.TestCase):
                 self.assertEqual(result['ui_wiring']['gametext_setters_filtered'], 2)
                 self.assertEqual(result['ui_wiring']['gametext_setters_filtered_containers'], 1)
                 self.assertEqual(result['ui_wiring']['single_domain_classes'], 1)
+                self.assertEqual(result['api_catalog']['delta_fields_normalized_mapped'], 1)
+                self.assertEqual(result['scene_graph']['csharp_roundtrip_bytes'], 128)
+                self.assertEqual(result['resource_paths']['combined_attributed_bundles'], 2)
+                self.assertEqual(result['protocol_build']['total_classes'], 4)
 
                 for name, good, regex in defaults:
                     bad_cases = [
                         {**good, 'catalog': 'stale'},
                         {**good, 'errors': ['boom']},
-                        {**good, 'errors': 0},
+                        {**good, 'errors': 0 if name != 'scene_graph_summary.json' else 1},
                         {**good, 'errors': None},
                         {k: v for k, v in good.items() if k != 'errors'},
                     ]
@@ -693,6 +759,8 @@ class ProgressTests(unittest.TestCase):
                         bad_cases.extend([
                             {**good, 'version': '4.6.5'},
                             {**good, 'declarations_sha256': 'stale'},
+                            {**good, 'evidence_sha256': 'stale'},
+                            {**good, 'schema_sha256': 'stale'},
                             {**good, 'api_fields_typed': True},
                             {**good, 'api_fields_direct': 2},
                             {**good, 'api_fields_unresolved': 2},
@@ -708,6 +776,12 @@ class ProgressTests(unittest.TestCase):
                             {**good, 'delta_fields_mapped': 3},
                             {**good, 'delta_distinct_fields_total': 3},
                             {**good, 'delta_distinct_fields_mapped': 2},
+                            {**good, 'delta_fields_normalized_mapped': 0},
+                            {**good, 'delta_fields_normalized_mapped': 3},
+                            {**good, 'delta_fields_wrapper': 2},
+                            {**good, 'delta_distinct_fields_normalized_mapped': 0},
+                            {**good, 'delta_distinct_fields_normalized_mapped': 3},
+                            {**good, 'delta_distinct_fields_normalized_mapped': 2},
                             {k: v for k, v in good.items() if k != 'save_t_tables'},
                             {k: v for k, v in good.items() if k != 'player_state_fields_unresolved'},
                         ])
@@ -752,12 +826,78 @@ class ProgressTests(unittest.TestCase):
                             {**good, 'total_anim_events': 1},
                             {k: v for k, v in good.items() if k != 'anim_methods_filtered'},
                         ])
+                    if name == 'scene_graph_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'scenes_sha256': 'stale'},
+                            {**good, 'errors': 1},
+                            {**good, 'errors': False},
+                            {**good, 'errors': []},
+                            {**good, 'scenes': 1},
+                            {**good, 'game_objects': 1},
+                            {**good, 'total_objects': 1},
+                            {**good, 'monobehaviours': 1},
+                            {**good, 'decoded_monobehaviours': 1},
+                            {**good, 'read_errors': 1},
+                            {**good, 'parent_child_mismatches': 1},
+                            {**good, 'cycles': 1},
+                            {**good, 'component_backref_mismatches': 1},
+                            {**good, 'monobehaviour_parity_mismatches': 1},
+                            {**good, 'csharp_roundtrip_bytes': 0},
+                            {**good, 'csharp_verified_scenes': 1},
+                            {**good, 'csharp_verified_nodes': 1},
+                            {**good, 'csharp_verified_components': 1},
+                            {**good, 'csharp_dll_sha256': 'wrong'},
+                            {**good, 'ui_nodes': {**good['ui_nodes'], 'total': 1}},
+                            {k: v for k, v in good.items() if k != 'ui_nodes'},
+                        ])
+                    if name == 'resource_paths_summary.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'constants_sha256': 'stale'},
+                            {**good, 'manifest_summary_sha256': 'stale'},
+                            {**good, 'bundles_total': 10},
+                            {**good, 'templates_matched': 2},
+                            {**good, 'templates_parameterized': 2},
+                            {**good, 'resource_path_templates': 3},
+                            {**good, 'bundles_newly_attributed': 2},
+                            {**good, 'bundles_matched': 3, 'template_match_rows': 2},
+                            {**good, 'template_entity_bundles': 2},
+                            {**good, 'combined_attributed_bundles': 57041},
+                            {**good, 'combined_attributed_bundles': 3},
+                            {k: v for k, v in good.items() if k != 'bundles_newly_attributed'},
+                        ])
+                    if name == 'protocol/verified.json':
+                        bad_cases.extend([
+                            {**good, 'version': '4.6.5'},
+                            {**good, 'declarations_sha256': 'stale'},
+                            {**good, 'dll_sha256': 'wrong'},
+                            {**good, 'total_classes': 5},
+                            {**good, 'typed_fields': 4},
+                            {**good, 'total_fields': 6},
+                            {**good, 'roundtrip_verified_classes': 3},
+                            {**good, 'roundtrip_verified_fields': 4},
+                            {**good, 'roundtrip_verified_dto_refs': 0},
+                            {**good, 'roundtrip_verified_opaque': 1},
+                            {**good, 'json_property_names_verified': 4},
+                            {**good, 'sync_define_redacted_omitted': 1},
+                            {**good, 'sync_define_filtered_omitted': 1},
+                            {k: v for k, v in good.items() if k != 'dll_sha256'},
+                        ])
                     for idx, payload_bad in enumerate(bad_cases):
                         for fn, ok_obj, _ in defaults:
                             (base / fn).write_text(json.dumps(ok_obj))
                         (base / name).write_text(json.dumps(payload_bad))
                         with self.subTest(file=name, case=idx), self.assertRaisesRegex(ValueError, regex):
                             collect()
+
+                for fn, ok_obj, _ in defaults:
+                    (base / fn).write_text(json.dumps(ok_obj))
+                (sg_dir / 'verified.json').write_text(json.dumps({**sg_ver_ok, 'max_depth': 1}))
+                with self.subTest(file='scene_graph/verified.json', case='max_depth'), \
+                        self.assertRaisesRegex(ValueError, 'Scene graph catalog/metadata mismatch or errors'):
+                    collect()
+                (sg_dir / 'verified.json').write_text(json.dumps(sg_ver_ok))
 
     def test_default_totals(self):
         self.assertEqual(default_counts(dict(numeric_defaults=3))['all_defaults'], 3)

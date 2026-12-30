@@ -408,6 +408,70 @@ def field_evidence(meta, db):
     return evidence
 
 
+def byval_span_evidence(meta, evidence, known=None, *, require_corroboration=False):
+    """Validate the v31 index layout, then add field and parameter votes in place."""
+    if known is None:
+        known = sorted(meta.byval)
+    if not known:
+        return evidence
+
+    # Check the entire metadata table, even for members omitted from the export.
+    first = known[0]
+    if any(m[2] >= first and m[2] not in meta.byval for m in meta.methods):
+        raise ValueError('Non-byval method return in byval range')
+    all_field_span = {f[1] for f in meta.fields if f[1] >= first and f[1] not in meta.byval}
+    all_param_span = {p[2] for p in meta.params if p[2] >= first and p[2] not in meta.byval}
+    if not all_field_span.isdisjoint(all_param_span):
+        raise ValueError('Overlapping field and parameter indices')
+    indices = all_field_span | all_param_span
+    if indices and max(indices) > known[-1]:
+        raise ValueError('Member index beyond last byval')
+
+    # Cache each validated owner once. Generic groups cannot identify a concrete
+    # type from the preceding byval index alone.
+    candidates = {}
+    for index in indices:
+        owner = byval_owner(meta, known, index)
+        if owner is None or meta.types[owner][6] >= 0 or '`' in meta.names[owner]:
+            raise ValueError('Missing or generic byval owner')
+        if named(meta.names[owner]):
+            candidates[index] = meta.names[owner]
+
+    corroborated = 0
+    for index, kinds in evidence.items():
+        if index < first or len(kinds) != 1:
+            continue
+        kind, = kinds
+        if not kind or EXCLUDED.search(kind):
+            continue
+        owner = byval_owner(meta, known, index)
+        if owner is None or meta.names[owner] != kind:
+            raise ValueError('Byval owner disagrees with existing evidence')
+        corroborated += 1
+    if require_corroboration and not corroborated:
+        raise ValueError('No corroborating byval evidence')
+
+    def vote(index, source):
+        if index not in candidates or any(
+                kind and EXCLUDED.search(kind) for kind in evidence.get(index, ())):
+            return
+        evidence[index][candidates[index]].add(source)
+
+    for i, t in enumerate(meta.types):
+        if EXCLUDED.search(meta.names[i]):
+            continue
+        for f in meta.span(meta.fields, t[8], t[18]):
+            if f[1] in all_field_span and not EXCLUDED.search(meta.string(f[0])):
+                vote(f[1], 'byval field span')
+        for m in meta.span(meta.methods, t[9], t[16]):
+            if EXCLUDED.search(meta.string(m[0])):
+                continue
+            for p in meta.span(meta.params, m[4], m[10]):
+                if p[2] in all_param_span and not EXCLUDED.search(meta.string(p[0])):
+                    vote(p[2], 'byval param span')
+    return evidence
+
+
 def unique_types(evidence):
     return {i: next(iter(kinds)) for i, kinds in evidence.items() if len(kinds) == 1}
 
@@ -483,7 +547,9 @@ def main():
         catalog = db.execute('SELECT catalog FROM source').fetchone()[0]
         if catalog != code['dmm_catalog']:
             raise ValueError('Catalog mismatch')
-        export(meta, field_evidence(meta, db), metadata, catalog)
+        evidence = field_evidence(meta, db)
+        byval_span_evidence(meta, evidence, require_corroboration=True)
+        export(meta, evidence, metadata, catalog)
     finally:
         db.close()
 

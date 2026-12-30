@@ -77,6 +77,34 @@ class CatalogTests(unittest.TestCase):
         rows.append(dto(10, 'A.TestOneRequestData'))
         self.assertNotIn('A', [p[0] for p in api.pair_types(api.catalog_rows(rows, {})[0])])
 
+    def test_namespace_suffix_roles(self):
+        names = ['Request.AwardUpdateRequest', 'Request.AwardUpdateConnection',
+                 'Response.AwardUpdateResponse', 'Request.AwardUpdateResponse',
+                 'Request.Outer+AwardUpdateRequest', 'Response.Response', 'Other.AwardUpdateRequest']
+        types, _ = api.catalog_rows([dto(i, name) for i, name in enumerate(names)], {})
+        self.assertEqual([t[4] for t in types], ['request', 'connection', 'response'] + ['other'] * 4)
+        self.assertEqual(list(api.pair_types(types)), [('Request', 'awardupdate', 0, None, 1)])
+
+    def test_connect_top_level_alias_only(self):
+        names = ['ConnectionData.ConnectAwardUpdate+ResponseData',
+                 'Cloverlab.ConnectionDatas.ConnectAwardUpdateConnectionData',
+                 'ConnectionData.ConnectionAwardUpdate+RequestData',
+                 'Example.Outer+ConnectAwardUpdateRequestData', 'Example.ConnectAwardUpdate']
+        types, _ = api.catalog_rows([dto(i, name) for i, name in enumerate(names)], {})
+        rows = list(api.endpoint_rows(['award/update', 'connect/award_update', 'ionaward/update'],
+                                      types * 2, SimpleNamespace(game=[])))
+        self.assertEqual(rows[0][3:7], ('linked_dto', '', names[0], names[1]))
+        self.assertEqual(rows[1][4:7], (names[3], names[0], names[1]))
+        self.assertEqual(rows[2][3], 'literal_only')
+
+    def test_connect_alias_requires_wrapper_namespace(self):
+        names = ['Response.ConnectFooResponse', 'ConnectionData.ConnectFooUpdate+ResponseData',
+                 'Example.ConnectFooUpdateConnectionData']
+        types, _ = api.catalog_rows([dto(i, name) for i, name in enumerate(names)], {})
+        response, update = api.endpoint_rows(['foo/response', 'foo/update'], types, SimpleNamespace(game=[]))
+        self.assertEqual(response[3:7], ('literal_only', '', '', ''))
+        self.assertEqual(update[3:7], ('linked_dto', '', names[1], ''))
+
     def test_classification_redaction_and_link_priority(self):
         names = ['BattleStartController', 'Request.PlayerSyncConnection', 'A.GameIndexApi',
                  'Request.BattleStartConnection', 'X+ItemGetController', 'AppGuard.ItemGetConnection',
@@ -122,6 +150,7 @@ class CatalogTests(unittest.TestCase):
             with closing(api.readonly(stage / api.DATABASE)) as db:
                 stored = db.execute('SELECT literal, link_status, connections, controllers '
                                     'FROM api_endpoints ORDER BY ordinal').fetchall()
+                kinds = Counter(r[0] for r in db.execute('SELECT match_kind FROM delta_channels'))
             with (stage / api.CSV).open(encoding='utf-8-sig', newline='') as stream:
                 exported = [(r['literal'], r['link_status'], r['connections'], r['controllers'])
                             for r in csv.DictReader(stream)]
@@ -138,6 +167,10 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(stats['delta_fields_mapped'], 3)
         self.assertEqual(stats['delta_distinct_fields_total'], 4)
         self.assertEqual(stats['delta_distinct_fields_mapped'], 2)
+        self.assertEqual(stats['delta_fields_normalized_mapped'], 4)
+        self.assertEqual(stats['delta_distinct_fields_normalized_mapped'], 3)
+        self.assertEqual(stats['delta_fields_wrapper'], 2)
+        self.assertEqual(kinds, dict(exact_table=3, plural_table=1, wrapper_common_response=2))
 
     def test_delta_is_exact(self):
         self.assertEqual(api.save_tables('-- CREATE TABLE t_skip (\nCREATE TABLE "t_one" (i);'
@@ -145,9 +178,16 @@ class CatalogTests(unittest.TestCase):
         tables = api.save_tables(api.SCHEMA.read_text(encoding='utf-8'))
         self.assertEqual(len(tables), 50)
         for name in ('t_character', 'after_t_character'):
-            self.assertEqual(api.delta(name, tables), ('t_character', 'mapped'))
-        for name in ('after_character', 't_characters', 'after_t_character_id', 'update_t_data'):
-            self.assertEqual(api.delta(name, tables), (None, 'unmapped'))
+            self.assertEqual(api.delta(name, tables), ('t_character', 'mapped', 'exact_table'))
+        self.assertEqual(api.delta('update_t_data', tables), (None, 'wrapper', 'wrapper_common_response'))
+        for name, table in [('t_characters', 't_character'), ('after_t_memories', 't_memory')]:
+            self.assertEqual(api.delta(name, tables), (table, 'normalized_mapped', 'plural_table'))
+        for name in ('after_t_character_id', 't_character_ids'):
+            self.assertEqual(api.delta(name, tables), ('t_character', 'normalized_mapped', 'id_ref_table'))
+        for name in ('after_character', 't_class', 't_unknown_ids', 'after_t_items'):
+            self.assertEqual(api.delta(name, tables | {'t_clas'}), (None, 'unmapped', 'unmapped'))
+        self.assertEqual(api.delta('t_characters', tables | {'t_characters'}),
+                         ('t_characters', 'mapped', 'exact_table'))
         self.assertIsNone(api.delta('update_t_data2', tables))
         self.assertIsNone(api.delta('before_t_character', tables))
 
@@ -278,10 +318,11 @@ class SnapshotFixture(unittest.TestCase):
         with self.assertRaises(ValueError):
             api.validate_staged(self.dest, stats)
         api.build()
-        stats['version'] = 'D:/foo'
-        (self.dest / api.SUMMARY).write_text(json.dumps(stats))
-        with self.assertRaises(ValueError):
-            api.validate_staged(self.dest, stats)
+        for key in ('version', 'evidence_sha256', 'schema_sha256'):
+            unsafe = {**stats, key: 'D:/foo'}
+            (self.dest / api.SUMMARY).write_text(json.dumps(unsafe))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                api.validate_staged(self.dest, unsafe)
 
     def test_atomic_failure_restores_set_with_summary_last(self):
         old = {self.dest / name: name.encode() for name in (api.DATABASE, api.SUMMARY)}
@@ -316,12 +357,19 @@ class InstalledSnapshot(unittest.TestCase):
         meta = api.metadata_extract.Metadata(data['metadata'])
         game = {meta.names[i] for i in meta.game}
         with closing(api.readonly(api.OUT / 'recovery' / api.DATABASE)) as db:
-            for name, prefix, baseline in [('api', 'api', 3780), ('state', 'player_state', 767)]:
+            for name, prefix, baseline, typed in [('api', 'api', 4719, 4335),
+                                                  ('state', 'player_state', 787, 764)]:
                 raw = {r['type_id']: r for r in json.loads(data[name])}
                 self.assertEqual(sum(int(f['type_name'][5:]) in accepted for r in raw.values()
                                      for f in r['fields'] if f['type_name'].startswith('Type#')), baseline)
-                for idx, ordinal, owner, field, kind, resolved, source in db.execute(
-                        f'SELECT * FROM {prefix}_fields'):
+                expected = {(i, j) for i, row in raw.items()
+                            if not any(map(api.excluded, row['inheritance']))
+                            and not api.excluded(api.identity(row)[1])
+                            for j, f in enumerate(row['fields']) if not any(map(api.excluded, api.strings(f)))}
+                fields = list(db.execute(f'SELECT * FROM {prefix}_fields'))
+                self.assertEqual({row[:2] for row in fields}, expected)
+                self.assertEqual(sum(r[5] is not None for r in fields), typed)
+                for idx, ordinal, owner, field, kind, resolved, source in fields:
                     f = raw[idx]['fields'][ordinal]
                     self.assertEqual((owner, field, kind), (f['declared_by'], f['name'], f['type_name']))
                     candidate = accepted.get(int(kind[5:])) if kind.startswith('Type#') else kind
@@ -342,7 +390,12 @@ class InstalledSnapshot(unittest.TestCase):
                 stem = re.sub('[^a-z0-9]', '', literal.lower())
                 for role, values in zip(api.ROLES, links[:3]):
                     for name in filter(None, values.split('|')):
-                        self.assertEqual(by_name[name], (stem, role))
+                        direct, actual_role = by_name[name]
+                        self.assertEqual(actual_role, role)
+                        if direct != stem:
+                            top = name.split('.')[-1].split('+')[0]
+                            self.assertRegex(top, r'^Connect(?!ion)')
+                            self.assertEqual(stem, api.extract.normalize(top[7:].removesuffix('ConnectionData')))
                 self.assertEqual(status, 'linked_dto' if any(links[:3]) else
                                  'linked_connection' if links[3] else 'linked_controller_only')
                 for values, suffix in zip(links[3:], (r'(api|connection)$', r'controller$'), strict=True):
@@ -366,6 +419,8 @@ class InstalledSnapshot(unittest.TestCase):
         stats = json.loads((dest / api.SUMMARY).read_bytes())
         api.validate_staged(dest, stats)
         self.assertEqual({k: stats[k] for k in pins}, pins)
+        self.assertEqual(stats['evidence_sha256'], digests['evidence'])
+        self.assertEqual(stats['schema_sha256'], digests['schema'])
         self.assertEqual(stats['errors'], [])
         with closing(api.readonly(dest / api.DATABASE)) as db:
             self.assertEqual(db.execute('SELECT * FROM source').fetchall(), [tuple(pins.values())])
@@ -376,17 +431,25 @@ class InstalledSnapshot(unittest.TestCase):
                 self.assertEqual(sum(counts.values()), stats[prefix + '_fields_total'])
                 self.assertEqual(counts['direct'] + counts['inferred'], stats[prefix + '_fields_typed'])
             tables = api.save_tables(api.SCHEMA.read_text(encoding='utf-8'))
-            expected = {(i, pos, name, name.removeprefix('after_') if name.removeprefix('after_')
-                         in tables else None) for i, pos, name in db.execute(
+            expected = {(i, pos, name, *api.delta(name, tables)) for i, pos, name in db.execute(
                              'SELECT type_id,ordinal,name FROM api_fields')
                         if name.startswith(('after_', 't_')) or name == 'update_t_data'}
-            self.assertEqual(set(db.execute('SELECT type_id,ordinal,field_name,table_name FROM delta_channels')),
-                             expected)
+            self.assertEqual(set(db.execute('SELECT * FROM delta_channels')), expected)
+            exact = [r for r in expected if r[2].removeprefix('after_') in tables]
+            for row in exact:
+                self.assertEqual(row[3:], (row[2].removeprefix('after_'), 'mapped', 'exact_table'))
+            self.assertEqual(Counter(r[-1] for r in expected), dict(
+                exact_table=46, plural_table=92, id_ref_table=64, wrapper_common_response=278, unmapped=273))
             self.assertEqual(len(expected), stats['delta_fields_total'])
-            self.assertEqual(sum(r[-1] is not None for r in expected), stats['delta_fields_mapped'])
+            self.assertEqual(len(exact), stats['delta_fields_mapped'])
+            self.assertEqual(stats['delta_fields_wrapper'], 278)
+            self.assertEqual(stats['delta_fields_normalized_mapped'], 202)
             self.assertEqual(len({r[2] for r in expected}), stats['delta_distinct_fields_total'])
-            self.assertEqual(len({r[2] for r in expected if r[-1] is not None}),
-                             stats['delta_distinct_fields_mapped'])
+            self.assertEqual(len({r[2] for r in exact}), stats['delta_distinct_fields_mapped'])
+            self.assertEqual(stats['delta_distinct_fields_normalized_mapped'], 60)
+            self.assertEqual([stats[role + '_types'] for role in api.ROLES], [329, 492, 359])
+            self.assertEqual((stats['linked_gameplay_endpoints'], stats['gameplay_endpoints']), (147, 341))
+            self.assertEqual(stats['linked_dto_endpoints'], 147)
             endpoints = list(db.execute('SELECT * FROM api_endpoints ORDER BY ordinal'))
             self.assertEqual(len(endpoints), 399)
             self.assertEqual(Counter(e[3] for e in endpoints), stats['link_statuses'])

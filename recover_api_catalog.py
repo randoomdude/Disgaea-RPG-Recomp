@@ -166,6 +166,11 @@ def identity(row):
             return ns, extract.normalize(stem), role
     if not sep and 'Cloverlab.ConnectionDatas.ConnectionBase' in row['inheritance'][1:]:
         return ns, extract.normalize(name), 'connection'
+    if not sep:
+        for namespace, suffix in (('Request', 'Request'), ('Request', 'Connection'),
+                                  ('Response', 'Response')):
+            if ns == namespace and leaf.endswith(suffix) and len(leaf) > len(suffix):
+                return ns, extract.normalize(leaf.removesuffix(suffix)), suffix.lower()
     return ns, '', 'other'
 
 
@@ -197,9 +202,17 @@ def classify(literal):
 
 def endpoint_rows(literals, types, meta):
     matches = defaultdict(lambda: defaultdict(list))
-    for _, full, _, stem, role, *_ in types:
-        if stem and role in ROLES and not excluded(full):
+    for _, full, ns, stem, role, *_ in types:
+        if role not in ROLES or excluded(full):
+            continue
+        if stem:
             matches[stem][role].append(full)
+        top = full.rpartition('.')[2].partition('+')[0]
+        if (ns in {'ConnectionData', 'Cloverlab.ConnectionDatas'}
+                and top.startswith('Connect') and not top.startswith('Connection')):
+            alt = extract.normalize(top.removeprefix('Connect').removesuffix('ConnectionData'))
+            if alt:
+                matches[alt][role].append(full)
     for i in meta.game:
         full = meta.names[i]
         name = full.rpartition('.')[2]
@@ -226,7 +239,7 @@ def endpoint_rows(literals, types, meta):
             if excluded(literal) or not ROUTE.fullmatch(literal):
                 literal = None
         yield (i, literal, category, status,
-               *('|'.join(sorted(links.get(k, ()))) for k in (*ROLES, 'connections', 'controllers')))
+               *('|'.join(sorted(set(links.get(k, ())))) for k in (*ROLES, 'connections', 'controllers')))
 
 
 def save_tables(sql):
@@ -236,12 +249,21 @@ def save_tables(sql):
 
 
 def delta(name, tables):
-    if name.startswith(('t_', 'after_')) or name == 'update_t_data':
-        target = name.removeprefix('after_')
-        if target in tables:
-            return target, 'mapped'
-        return None, 'unmapped'
-    return None
+    if name == 'update_t_data':
+        return None, 'wrapper', 'wrapper_common_response'
+    if not name.startswith(('t_', 'after_')):
+        return None
+    base = name.removeprefix('after_')
+    if base in tables:
+        return base, 'mapped', 'exact_table'
+    if base.startswith('t_'):
+        if base.endswith('ies') and base[:-3] + 'y' in tables:
+            return base[:-3] + 'y', 'normalized_mapped', 'plural_table'
+        if base.endswith('s') and not base.endswith('ss') and base[:-1] in tables:
+            return base[:-1], 'normalized_mapped', 'plural_table'
+        if base.endswith(('_id', '_ids')) and base.rpartition('_')[0] in tables:
+            return base.rpartition('_')[0], 'normalized_mapped', 'id_ref_table'
+    return None, 'unmapped', 'unmapped'
 
 
 def members(row, key):
@@ -307,7 +329,7 @@ def populate(db, pins, catalogs, accepted, meta, tables):
             request_types TEXT, response_types TEXT, connection_types TEXT,
             connections TEXT, controllers TEXT);
         CREATE TABLE delta_channels(
-            type_id INTEGER, ordinal INTEGER, field_name TEXT, table_name TEXT, status TEXT,
+            type_id INTEGER, ordinal INTEGER, field_name TEXT, table_name TEXT, status TEXT, match_kind TEXT,
             PRIMARY KEY(type_id, ordinal), FOREIGN KEY(type_id, ordinal) REFERENCES api_fields);
     """)
     db.execute('INSERT INTO source VALUES(:catalog,:metadata,:version,:declarations_sha256)', pins)
@@ -319,7 +341,10 @@ def populate(db, pins, catalogs, accepted, meta, tables):
     # Consumers can join by type_id and filter by role or namespace.
     channels = [(idx, pos, name, *result) for idx, pos, _, name, *_ in af
                 if (result := delta(name, tables))]
-    db.executemany('INSERT INTO delta_channels VALUES(?,?,?,?,?)', channels)
+    db.executemany('INSERT INTO delta_channels VALUES(?,?,?,?,?,?)', channels)
+    exact = [c[2] for c in channels if c[-1] == 'exact_table']
+    mapped = [c[2] for c in channels if c[-1] in ('exact_table', 'plural_table', 'id_ref_table')]
+    wrappers = sum(c[-1] == 'wrapper_common_response' for c in channels)
     roles = Counter(row[4] for row in at)
     for role in ROLES:
         stats[role + '_types'] = roles[role]
@@ -335,9 +360,14 @@ def populate(db, pins, catalogs, accepted, meta, tables):
                  non_gameplay_literals=statuses['non_gameplay'],
                  categories=dict(categories), link_statuses=dict(statuses), save_t_tables=len(tables),
                  delta_fields_total=len(channels),
-                 delta_fields_mapped=sum(c[-1] == 'mapped' for c in channels),
+                 delta_fields_mapped=len(exact), delta_fields_normalized_mapped=len(mapped),
+                 delta_fields_wrapper=wrappers,
                  delta_distinct_fields_total=len({c[2] for c in channels}),
-                 delta_distinct_fields_mapped=len({c[2] for c in channels if c[-1] == 'mapped'}))
+                 delta_distinct_fields_mapped=len(set(exact)),
+                 delta_distinct_fields_normalized_mapped=len(set(mapped)))
+    if not (len(exact) <= len(mapped) <= len(channels) - wrappers
+            and len(set(exact)) <= len(set(mapped)) <= stats['delta_distinct_fields_total']):
+        stats['errors'].append('Delta count mismatch')
     if len(tables) != 50:
         stats['errors'].append('Unexpected save table count')
     if (len(endpoints) != len(literals)
@@ -354,7 +384,8 @@ def validate_staged(stage, stats):
     if summary != stats or summary['errors']:
         raise ValueError('Invalid summary')
     # These exact fixed labels contain "sha256" or "dpoint". Never exempt values.
-    fixed = {'declarations_sha256', 'total_endpoint_literals', 'gameplay_endpoints',
+    fixed = {'declarations_sha256', 'evidence_sha256', 'schema_sha256',
+             'total_endpoint_literals', 'gameplay_endpoints',
              'linked_gameplay_endpoints', 'literal_only_gameplay_endpoints',
              'linked_dto_endpoints', 'linked_connection_endpoints', 'linked_controller_only_endpoints'}
     for key, value in summary.items():
@@ -408,6 +439,7 @@ def stage_outputs(stage, pins, catalogs, accepted, meta, tables):
 
 def build():
     data, fingerprints, pins = read_inputs()
+    pins.update(evidence_sha256=fingerprints['evidence'], schema_sha256=fingerprints['schema'])
     meta = metadata_extract.Metadata(data['metadata'])
     verify_snapshot(meta, fingerprints)
     catalogs = load_catalogs(data, meta)

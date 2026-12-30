@@ -1,0 +1,276 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.Json;
+
+namespace Recovered.SceneGraph;
+
+internal static class CheckSceneGraph
+{
+    public static int Main(string[] args)
+    {
+        if (args.Length != 5)
+        {
+            Console.Error.WriteLine("Usage: SceneGraph <bin_path> <expected_scenes> <expected_game_objects> <expected_roots> <expected_monobehaviours>");
+            return 2;
+        }
+
+        string binPath = args[0];
+        int expectedScenes = int.Parse(args[1]);
+        int expectedGameObjects = int.Parse(args[2]);
+        int expectedRoots = int.Parse(args[3]);
+        int expectedMonoBehaviours = int.Parse(args[4]);
+
+        byte[] raw = File.ReadAllBytes(binPath);
+        SceneArchive archive;
+        using (var ms = new MemoryStream(raw, false))
+        using (var r = new BinaryReader(ms, SceneArchive.StrictUtf8, true))
+        {
+            archive = SceneArchive.Read(r);
+            if (ms.Position != raw.Length)
+                throw new InvalidDataException($"Trailing bytes after archive: {raw.Length - ms.Position}");
+        }
+
+        int totalGameObjects = 0;
+        int totalTransforms = 0;
+        int totalRectTransforms = 0;
+        int totalRoots = 0;
+        int maxDepth = 0;
+        int totalComponents = 0;
+        int totalMonoBehaviours = 0;
+        int totalExternals = 0;
+
+        var seenScenes = new Dictionary<int, byte>();
+        int expectedSceneIndex = 0;
+        foreach (var scene in archive.Scenes)
+        {
+            if (!seenScenes.TryAdd(scene.SceneIndex, 0))
+                throw new InvalidDataException($"Duplicate scene index: {scene.SceneIndex}");
+            if (scene.SceneIndex != expectedSceneIndex)
+                throw new InvalidDataException($"Non-contiguous scene index: expected {expectedSceneIndex}, got {scene.SceneIndex}");
+            expectedSceneIndex++;
+
+            if (string.IsNullOrEmpty(scene.Path))
+                throw new InvalidDataException($"Empty scene path for scene {scene.SceneIndex}");
+            if (scene.Path.StartsWith("<redacted:", StringComparison.Ordinal) && scene.Path != $"<redacted:scene_{scene.SceneIndex}>")
+                throw new InvalidDataException($"Malformed redacted scene path '{scene.Path}' for scene {scene.SceneIndex}");
+
+            var goMap = new Dictionary<long, GameObjectRecord>(scene.GameObjects.Length);
+            foreach (var go in scene.GameObjects)
+            {
+                if (!goMap.TryAdd(go.PathId, go))
+                    throw new InvalidDataException($"Duplicate GameObject {go.PathId} in scene {scene.SceneIndex}");
+                if (go.NameRedacted != 0 && go.NameRedacted != 1)
+                    throw new InvalidDataException($"Invalid NameRedacted flag {go.NameRedacted} on GameObject {go.PathId} in scene {scene.SceneIndex}");
+                if (go.NameRedacted == 1 && go.Name.Length != 0)
+                    throw new InvalidDataException($"Redacted GameObject {go.PathId} retains text in scene {scene.SceneIndex}");
+                if (go.NameRedacted == 0 && go.Name.Length == 0)
+                    throw new InvalidDataException($"Unredacted GameObject {go.PathId} has empty name in scene {scene.SceneIndex}");
+            }
+
+            var trMap = new Dictionary<long, TransformRecord>(scene.Transforms.Length);
+            var roots = new List<TransformRecord>();
+            foreach (var tr in scene.Transforms)
+            {
+                if (!trMap.TryAdd(tr.PathId, tr))
+                    throw new InvalidDataException($"Duplicate Transform {tr.PathId} in scene {scene.SceneIndex}");
+                if (!goMap.TryGetValue(tr.GameObjectId, out var owner))
+                    throw new InvalidDataException($"Transform {tr.PathId} references missing GameObject {tr.GameObjectId} in scene {scene.SceneIndex}");
+                if (owner.TransformId != tr.PathId)
+                    throw new InvalidDataException($"Transform {tr.PathId} backref mismatch on GameObject {owner.PathId} in scene {scene.SceneIndex}");
+                if (tr.IsRect != 0 && tr.IsRect != 1)
+                    throw new InvalidDataException($"Invalid IsRect flag {tr.IsRect} on Transform {tr.PathId} in scene {scene.SceneIndex}");
+                if (tr.IsRect != 0)
+                    totalRectTransforms++;
+                else
+                    totalTransforms++;
+                if (tr.ParentId == 0)
+                {
+                    if (tr.SiblingIndex != -1)
+                        throw new InvalidDataException($"Root Transform {tr.PathId} has invalid sibling index {tr.SiblingIndex}");
+                    roots.Add(tr);
+                }
+            }
+
+            // Mutual parent-child verification.
+            foreach (var tr in scene.Transforms)
+            {
+                if (tr.ParentId != 0)
+                {
+                    if (!trMap.TryGetValue(tr.ParentId, out var parent))
+                        throw new InvalidDataException($"Transform {tr.PathId} references missing parent {tr.ParentId}");
+                    if (tr.SiblingIndex < 0 || tr.SiblingIndex >= parent.ChildIds.Length || parent.ChildIds[tr.SiblingIndex] != tr.PathId)
+                        throw new InvalidDataException($"Transform {tr.PathId} sibling index mismatch on parent {parent.PathId}");
+                }
+
+                var seenChildren = new Dictionary<long, byte>(tr.ChildIds.Length);
+                for (int i = 0; i < tr.ChildIds.Length; i++)
+                {
+                    long cid = tr.ChildIds[i];
+                    if (!seenChildren.TryAdd(cid, 0))
+                        throw new InvalidDataException($"Duplicate child {cid} under Transform {tr.PathId}");
+                    if (!trMap.TryGetValue(cid, out var child))
+                        throw new InvalidDataException($"Transform {tr.PathId} references missing child {cid}");
+                    if (child.ParentId != tr.PathId || child.SiblingIndex != i)
+                        throw new InvalidDataException($"Child {cid} parent backref mismatch under Transform {tr.PathId}");
+                }
+            }
+
+            // Iterative cycle detection and exact depth verification.
+            var visited = new Dictionary<long, byte>(scene.Transforms.Length);
+            var stack = new Stack<(TransformRecord Node, int Depth)>();
+            foreach (var root in roots)
+            {
+                stack.Push((root, 0));
+            }
+            while (stack.Count > 0)
+            {
+                var (node, depth) = stack.Pop();
+                if (!visited.TryAdd(node.PathId, 0))
+                    throw new InvalidDataException($"Cycle detected at Transform {node.PathId} in scene {scene.SceneIndex}");
+                if (node.Depth != depth)
+                    throw new InvalidDataException($"Depth mismatch at Transform {node.PathId}: expected {depth}, got {node.Depth}");
+                if (depth > maxDepth)
+                    maxDepth = depth;
+                for (int i = node.ChildIds.Length - 1; i >= 0; i--)
+                {
+                    stack.Push((trMap[node.ChildIds[i]], depth + 1));
+                }
+            }
+            if (visited.Count != scene.Transforms.Length)
+                throw new InvalidDataException($"Unreachable or cyclic transforms in scene {scene.SceneIndex}: visited {visited.Count} of {scene.Transforms.Length}");
+
+            // Component-to-GameObject bijection and exact Transform parity.
+            var seenCompIds = new Dictionary<long, byte>(scene.Components.Length);
+            var compOrders = new Dictionary<long, List<int>>(scene.GameObjects.Length);
+            var compMbCounts = new Dictionary<long, int>(scene.GameObjects.Length);
+            var compTrIds = new Dictionary<long, List<long>>(scene.GameObjects.Length);
+            var sceneTrCount = 0;
+
+            foreach (var comp in scene.Components)
+            {
+                if (!seenCompIds.TryAdd(comp.PathId, 0))
+                    throw new InvalidDataException($"Duplicate Component {comp.PathId} in scene {scene.SceneIndex}");
+                bool isMb = comp.TypeName == "MonoBehaviour";
+                if (isMb)
+                {
+                    // Allow only the three status values permitted by the privacy scan on this dataset.
+                    if (comp.MbStatus != "decoded" && comp.MbStatus != "header only" && comp.MbStatus != "missing layout")
+                        throw new InvalidDataException($"MonoBehaviour {comp.PathId} has invalid mb_status '{comp.MbStatus}' in scene {scene.SceneIndex}");
+                    if (comp.MbAssembly.Length == 0)
+                        throw new InvalidDataException($"MonoBehaviour {comp.PathId} has empty mb_assembly in scene {scene.SceneIndex}");
+                    totalMonoBehaviours++;
+                }
+                else
+                {
+                    if (comp.MbStatus.Length != 0 || comp.MbAssembly.Length != 0 || comp.MbClass.Length != 0)
+                        throw new InvalidDataException($"Non-MonoBehaviour component {comp.PathId} ({comp.TypeName}) has stray MonoBehaviour metadata in scene {scene.SceneIndex}");
+                }
+                if (comp.TypeName == "Transform" || comp.TypeName == "RectTransform")
+                {
+                    sceneTrCount++;
+                    if (!trMap.ContainsKey(comp.PathId))
+                        throw new InvalidDataException($"Component {comp.PathId} ({comp.TypeName}) missing from Transform table");
+                }
+                if (comp.GameObjectId == 0)
+                {
+                    if (comp.CompOrder != -1)
+                        throw new InvalidDataException($"Scene-level Component {comp.PathId} has invalid comp_order {comp.CompOrder}");
+                    continue;
+                }
+                if (!goMap.ContainsKey(comp.GameObjectId))
+                    throw new InvalidDataException($"Component {comp.PathId} references missing GameObject {comp.GameObjectId}");
+                if (!compOrders.TryGetValue(comp.GameObjectId, out var orders))
+                {
+                    orders = new List<int>();
+                    compOrders[comp.GameObjectId] = orders;
+                }
+                orders.Add(comp.CompOrder);
+                if (isMb)
+                    compMbCounts[comp.GameObjectId] = compMbCounts.GetValueOrDefault(comp.GameObjectId) + 1;
+                if (comp.TypeName == "Transform" || comp.TypeName == "RectTransform")
+                {
+                    if (!compTrIds.TryGetValue(comp.GameObjectId, out var tids))
+                    {
+                        tids = new List<long>(1);
+                        compTrIds[comp.GameObjectId] = tids;
+                    }
+                    tids.Add(comp.PathId);
+                }
+            }
+
+            if (sceneTrCount != scene.Transforms.Length)
+                throw new InvalidDataException($"Transform count mismatch in scene {scene.SceneIndex}: {sceneTrCount} vs {scene.Transforms.Length}");
+
+            foreach (var go in scene.GameObjects)
+            {
+                int actualCompCount = compOrders.TryGetValue(go.PathId, out var orders) ? orders.Count : 0;
+                if (actualCompCount != go.ComponentCount)
+                    throw new InvalidDataException($"GameObject {go.PathId} component count mismatch: {actualCompCount} vs {go.ComponentCount}");
+                if (orders != null)
+                {
+                    orders.Sort();
+                    for (int i = 0; i < orders.Count; i++)
+                    {
+                        if (orders[i] != i)
+                            throw new InvalidDataException($"GameObject {go.PathId} component order gap at {i}: got {orders[i]}");
+                    }
+                }
+                int actualMbCount = compMbCounts.GetValueOrDefault(go.PathId);
+                if (actualMbCount != go.MbCount)
+                    throw new InvalidDataException($"GameObject {go.PathId} MonoBehaviour count mismatch: {actualMbCount} vs {go.MbCount}");
+                if (!compTrIds.TryGetValue(go.PathId, out var tids) || tids.Count != 1 || tids[0] != go.TransformId)
+                    throw new InvalidDataException($"GameObject {go.PathId} Transform bijection mismatch");
+            }
+
+            var seenExt = new Dictionary<int, byte>(scene.Externals.Length);
+            foreach (var ext in scene.Externals)
+            {
+                if (!seenExt.TryAdd(ext.FileId, 0))
+                    throw new InvalidDataException($"Duplicate external file id {ext.FileId} in scene {scene.SceneIndex}");
+            }
+
+            totalGameObjects += scene.GameObjects.Length;
+            totalRoots += roots.Count;
+            totalComponents += scene.Components.Length;
+            totalExternals += scene.Externals.Length;
+        }
+
+        if (archive.Scenes.Length != expectedScenes)
+            throw new InvalidDataException($"Scene count mismatch: {archive.Scenes.Length} vs {expectedScenes}");
+        if (totalGameObjects != expectedGameObjects)
+            throw new InvalidDataException($"GameObject count mismatch: {totalGameObjects} vs {expectedGameObjects}");
+        if (totalRoots != expectedRoots)
+            throw new InvalidDataException($"Root count mismatch: {totalRoots} vs {expectedRoots}");
+        if (totalMonoBehaviours != expectedMonoBehaviours)
+            throw new InvalidDataException($"MonoBehaviour count mismatch: {totalMonoBehaviours} vs {expectedMonoBehaviours}");
+
+        // Byte-for-byte binary round-trip verification.
+        byte[] roundTripped;
+        using (var outMs = new MemoryStream(raw.Length))
+        using (var w = new BinaryWriter(outMs, SceneArchive.StrictUtf8, true))
+        {
+            archive.Write(w);
+            w.Flush();
+            roundTripped = outMs.ToArray();
+        }
+        if (roundTripped.Length != raw.Length || !raw.AsSpan().SequenceEqual(roundTripped))
+            throw new InvalidDataException($"Round-trip mismatch: {roundTripped.Length} vs {raw.Length} bytes");
+
+        var report = new
+        {
+            scenes = archive.Scenes.Length,
+            game_objects = totalGameObjects,
+            transforms = totalTransforms,
+            rect_transforms = totalRectTransforms,
+            roots = totalRoots,
+            max_depth = maxDepth,
+            components = totalComponents,
+            monobehaviours = totalMonoBehaviours,
+            externals = totalExternals,
+            roundtrip_bytes = roundTripped.Length,
+        };
+        Console.WriteLine(JsonSerializer.Serialize(report));
+        return 0;
+    }
+}

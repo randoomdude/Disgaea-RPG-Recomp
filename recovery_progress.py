@@ -1,7 +1,9 @@
 """Calculate measured progress on the pinned DMM 4.6.4 snapshot."""
 from collections import defaultdict
+from contextlib import closing
 from functools import lru_cache
 import json
+from pathlib import Path
 import sqlite3
 
 from asset_index import DEST
@@ -371,7 +373,9 @@ def collect():
                        'linked_connection_endpoints', 'linked_controller_only_endpoints',
                        'literal_only_gameplay_endpoints', 'non_gameplay_literals',
                        'save_t_tables', 'delta_fields_total', 'delta_fields_mapped',
-                       'delta_distinct_fields_total', 'delta_distinct_fields_mapped')
+                       'delta_fields_normalized_mapped', 'delta_fields_wrapper',
+                       'delta_distinct_fields_total', 'delta_distinct_fields_mapped',
+                       'delta_distinct_fields_normalized_mapped')
             ac = {k: _require_nonneg_int(report, k, msg) for k in ac_keys}
             if (ac['api_fields_direct'] + ac['api_fields_inferred'] != ac['api_fields_typed']
                     or ac['api_fields_typed'] + ac['api_fields_unresolved'] != ac['api_fields_total']
@@ -388,11 +392,32 @@ def collect():
                     + ac['linked_controller_only_endpoints'] != ac['linked_gameplay_endpoints']
                     or ac['linked_gameplay_endpoints'] + ac['literal_only_gameplay_endpoints']
                     != ac['gameplay_endpoints']
-                    or ac['delta_fields_mapped'] > ac['delta_fields_total']
-                    or ac['delta_distinct_fields_mapped'] > ac['delta_distinct_fields_total']
+                    or ac['delta_fields_mapped'] > ac['delta_fields_normalized_mapped']
+                    or ac['delta_fields_normalized_mapped'] > ac['delta_fields_total']
+                    or ac['delta_fields_normalized_mapped'] + ac['delta_fields_wrapper']
+                    > ac['delta_fields_total']
+                    or ac['delta_distinct_fields_mapped'] > ac['delta_distinct_fields_normalized_mapped']
+                    or ac['delta_distinct_fields_normalized_mapped'] > ac['delta_distinct_fields_total']
                     or ac['delta_distinct_fields_total'] > ac['delta_fields_total']
-                    or ac['delta_distinct_fields_mapped'] > ac['delta_fields_mapped']):
+                    or ac['delta_distinct_fields_mapped'] > ac['delta_fields_mapped']
+                    or ac['delta_distinct_fields_normalized_mapped']
+                    > ac['delta_fields_normalized_mapped']):
                 raise ValueError(msg)
+            evidence_path = DEST / 'field_evidence.csv'
+            if evidence_path.is_file() and report.get('evidence_sha256') != sha(evidence_path.read_bytes()):
+                raise ValueError(msg)
+            schema_path = Path(__file__).with_name('offline_server') / 'schema.sql'
+            if report.get('schema_sha256') != sha(schema_path.read_bytes()):
+                raise ValueError(msg)
+            api_db_path = DEST / 'api_catalog.sqlite3'
+            if api_db_path.is_file():
+                with closing(sqlite3.connect(api_db_path.resolve().as_uri() + '?mode=ro', uri=True)) as api_db:
+                    api_db.execute('PRAGMA query_only=ON')
+                    expected_source = [(code['dmm_catalog'], code['dmm_metadata_sha256'],
+                                        code['version'], decl.get('declarations_sha256'))]
+                    if api_db.execute('SELECT catalog,metadata,version,declarations_sha256 FROM source'
+                                      ).fetchall() != expected_source:
+                        raise ValueError(msg)
             out['api_catalog'] = ac
         semantics = DEST / 'semantics_summary.json'
         if semantics.exists():
@@ -493,6 +518,171 @@ def collect():
                         + out['base_traces']['total_events'])):
                 raise ValueError(msg)
             out['ui_wiring'] = uw
+        scene_graph = DEST / 'scene_graph_summary.json'
+        if scene_graph.exists():
+            report = json.loads(scene_graph.read_text())
+            msg = 'Scene graph catalog/metadata mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or isinstance(report.get('errors'), bool)
+                    or report.get('errors') != 0):
+                raise ValueError(msg)
+            ui_nodes = report.get('ui_nodes')
+            if not isinstance(ui_nodes, dict):
+                raise ValueError(msg)
+            ui_canvases = _require_nonneg_int(ui_nodes, 'Canvas', msg)
+            ui_groups = _require_nonneg_int(ui_nodes, 'CanvasGroup', msg)
+            ui_cameras = _require_nonneg_int(ui_nodes, 'Camera', msg)
+            ui_animators = _require_nonneg_int(ui_nodes, 'Animator', msg)
+            ui_total = _require_nonneg_int(ui_nodes, 'total', msg)
+            if ui_canvases + ui_groups + ui_cameras + ui_animators != ui_total:
+                raise ValueError(msg)
+            sg_keys = ('scenes', 'total_objects', 'unique_object_types', 'game_objects',
+                       'transforms', 'rect_transforms', 'components', 'roots', 'max_depth',
+                       'monobehaviours', 'decoded_monobehaviours', 'external_entries',
+                       'redacted_game_objects', 'redacted_mb_classes', 'redacted_mb_assemblies',
+                       'redacted_scene_paths', 'redacted_external_paths', 'read_errors',
+                       'parent_child_mismatches', 'cycles', 'component_backref_mismatches',
+                       'monobehaviour_parity_mismatches', 'csharp_roundtrip_bytes',
+                       'csharp_verified_scenes', 'csharp_verified_nodes',
+                       'csharp_verified_components')
+            sg = {k: _require_nonneg_int(report, k, msg) for k in sg_keys}
+            dll_sha = report.get('csharp_dll_sha256')
+            sg_verified_path = DEST / 'scene_graph/verified.json'
+            sg_dll_path = DEST / 'scene_graph/SceneGraph.dll'
+            if (not isinstance(dll_sha, str) or not dll_sha
+                    or not sg_verified_path.is_file() or not sg_dll_path.is_file()):
+                raise ValueError(msg)
+            sg_ver = json.loads(sg_verified_path.read_text())
+            scene_rows = db.execute('SELECT scene, path, digest FROM scenes.scenes ORDER BY scene').fetchall()
+            expected_scenes_sha = sha(json.dumps(
+                [[int(s), str(p), str(d)] for s, p, d in scene_rows],
+                separators=(',', ':'),
+            ).encode('utf-8'))
+            if (not isinstance(sg_ver, dict)
+                    or report.get('scenes_sha256') != expected_scenes_sha
+                    or sg_ver.get('catalog') != code['dmm_catalog']
+                    or sg_ver.get('metadata') != code['dmm_metadata_sha256']
+                    or sg_ver.get('version') != code['version']
+                    or sg_ver.get('dll_sha256') != dll_sha
+                    or sha(sg_dll_path.read_bytes()) != dll_sha
+                    or _require_nonneg_int(sg_ver, 'roundtrip_bytes', msg) != sg['csharp_roundtrip_bytes']
+                    or _require_nonneg_int(sg_ver, 'scenes', msg) != sg['scenes']
+                    or _require_nonneg_int(sg_ver, 'game_objects', msg) != sg['game_objects']
+                    or _require_nonneg_int(sg_ver, 'transforms', msg) != sg['transforms']
+                    or _require_nonneg_int(sg_ver, 'rect_transforms', msg) != sg['rect_transforms']
+                    or _require_nonneg_int(sg_ver, 'roots', msg) != sg['roots']
+                    or _require_nonneg_int(sg_ver, 'max_depth', msg) != sg['max_depth']
+                    or _require_nonneg_int(sg_ver, 'components', msg) != sg['components']
+                    or _require_nonneg_int(sg_ver, 'monobehaviours', msg) != sg['monobehaviours']
+                    or _require_nonneg_int(sg_ver, 'externals', msg) != sg['external_entries']):
+                raise ValueError(msg)
+            if (sg['scenes'] != out['scenes']
+                    or sg['game_objects'] != sg['transforms'] + sg['rect_transforms']
+                    or sg['game_objects'] + sg['components'] != sg['total_objects']
+                    or sg['monobehaviours'] != out['components']
+                    or sg['decoded_monobehaviours'] != out['decoded']
+                    or sg['read_errors'] != 0
+                    or sg['parent_child_mismatches'] != 0
+                    or sg['cycles'] != 0
+                    or sg['component_backref_mismatches'] != 0
+                    or sg['monobehaviour_parity_mismatches'] != 0
+                    or sg['csharp_verified_scenes'] != sg['scenes']
+                    or sg['csharp_verified_nodes'] != sg['game_objects']
+                    or sg['csharp_verified_components'] != sg['components']
+                    or sg['csharp_roundtrip_bytes'] <= 0):
+                raise ValueError(msg)
+            out['scene_graph'] = {
+                **sg,
+                'ui_nodes_total': ui_total,
+                'canvases': ui_canvases,
+                'canvas_groups': ui_groups,
+                'cameras': ui_cameras,
+                'animators': ui_animators,
+                'csharp_dll_sha256': dll_sha,
+            }
+        resource_paths = DEST / 'resource_paths_summary.json'
+        if resource_paths.exists():
+            report = json.loads(resource_paths.read_text())
+            msg = 'Resource paths catalog/metadata mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            rp_keys = ('templates_total', 'resource_path_templates', 'other_path_templates',
+                       'templates_filtered', 'templates_matched', 'templates_unmatched',
+                       'templates_parameterized', 'templates_literal', 'bundles_total',
+                       'bundles_matched', 'bundles_already_manifest_linked',
+                       'bundles_newly_attributed', 'combined_attributed_bundles',
+                       'template_match_rows', 'template_entity_links', 'template_entity_bundles')
+            rp = {k: _require_nonneg_int(report, k, msg) for k in rp_keys}
+            if (rp['bundles_total'] != out['bundles']
+                    or rp['templates_matched'] + rp['templates_unmatched'] != rp['templates_total']
+                    or rp['templates_parameterized'] + rp['templates_literal'] != rp['templates_total']
+                    or rp['resource_path_templates'] + rp['other_path_templates'] != rp['templates_total']
+                    or rp['bundles_already_manifest_linked'] + rp['bundles_newly_attributed']
+                    != rp['bundles_matched']
+                    or rp['bundles_matched'] > rp['bundles_total']
+                    or rp['bundles_matched'] > rp['template_match_rows']
+                    or rp['template_entity_bundles'] > rp['template_entity_links']
+                    or rp['combined_attributed_bundles'] > rp['bundles_total']
+                    or ('images_manifest' in out
+                        and rp['combined_attributed_bundles']
+                        != out['images_manifest']['manifest_linked_bundles']
+                        + rp['bundles_newly_attributed'])):
+                raise ValueError(msg)
+            constants_path = DEST / 'gameplay/constants.csv'
+            if constants_path.is_file() and report.get('constants_sha256') != sha(constants_path.read_bytes()):
+                raise ValueError(msg)
+            if images_manifest.is_file() and report.get('manifest_summary_sha256') != sha(images_manifest.read_bytes()):
+                raise ValueError(msg)
+            out['resource_paths'] = rp
+        protocol_verified = DEST / 'protocol/verified.json'
+        if protocol_verified.exists():
+            report = json.loads(protocol_verified.read_text())
+            msg = 'Protocol build metadata/digest mismatch or errors'
+            pb_dll_path = DEST / 'protocol/Protocol.dll'
+            dll_sha = report.get('dll_sha256') if isinstance(report, dict) else None
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('declarations_sha256') != decl.get('declarations_sha256')
+                    or report.get('errors') != []
+                    or not isinstance(dll_sha, str) or not dll_sha
+                    or not pb_dll_path.is_file()
+                    or sha(pb_dll_path.read_bytes()) != dll_sha):
+                raise ValueError(msg)
+            pb_keys = ('api_classes', 'player_state_classes', 'sync_define_classes',
+                       'total_classes', 'compiler_generated_skipped', 'total_fields',
+                       'typed_fields', 'scalar_string_fields', 'dto_ref_fields',
+                       'opaque_json_fields', 'sync_define_fields_emitted',
+                       'sync_define_redacted_omitted', 'sync_define_filtered_omitted',
+                       'roundtrip_verified_classes', 'roundtrip_verified_fields',
+                       'roundtrip_verified_dto_refs', 'roundtrip_verified_opaque',
+                       'json_property_names_verified')
+            pb = {k: _require_nonneg_int(report, k, msg) for k in pb_keys}
+            if (pb['api_classes'] + pb['player_state_classes'] + pb['sync_define_classes']
+                    != pb['total_classes']
+                    or pb['scalar_string_fields'] + pb['dto_ref_fields'] != pb['typed_fields']
+                    or pb['typed_fields'] + pb['opaque_json_fields'] != pb['total_fields']
+                    or pb['roundtrip_verified_classes'] != pb['total_classes']
+                    or pb['roundtrip_verified_fields'] != pb['total_fields']
+                    or pb['roundtrip_verified_dto_refs'] != pb['dto_ref_fields']
+                    or pb['roundtrip_verified_opaque'] != pb['opaque_json_fields']
+                    or pb['json_property_names_verified'] != pb['total_fields']
+                    or ('semantics' in out and (
+                        pb['sync_define_redacted_omitted']
+                        != out['semantics']['sync_define_names_redacted']
+                        or pb['sync_define_fields_emitted'] + pb['sync_define_redacted_omitted']
+                        + pb['sync_define_filtered_omitted']
+                        != out['semantics']['sync_define_fields']))):
+                raise ValueError(msg)
+            out['protocol_build'] = {**pb, 'dll_sha256': dll_sha}
         return out
     finally:
         db.close()
