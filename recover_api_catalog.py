@@ -7,6 +7,7 @@ their declaring owner, never an endpoint candidate from the old JSON export.
 from collections import Counter, defaultdict
 from contextlib import closing
 import csv
+import getpass
 from hashlib import sha256
 import io
 import json
@@ -47,8 +48,16 @@ def excluded(s):
                        metadata_extract.SENSITIVE.search(s) or EXTRA.search(s)))
 
 
+def _getpass_user():
+    try:
+        return getpass.getuser()
+    except Exception:
+        return None
+
+
 def usernames():
-    return {s.casefold() for s in (Path.home().name, os.getenv('USERNAME'), os.getenv('USER')) if s}
+    return {s.casefold() for s in (Path.home().name, os.getenv('USERNAME'), os.getenv('USER'),
+                                   _getpass_user()) if s}
 
 
 def validate_text(s, users, *, route=False):

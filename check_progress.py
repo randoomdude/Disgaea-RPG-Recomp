@@ -1,45 +1,49 @@
-"""Check the published Pass 9 snapshot without requiring local game data."""
+"""Check the published Pass 10 snapshot without requiring local game data."""
 
 from pathlib import Path
 
 
-def main():
-    root = Path(__file__).resolve().parent
+def verify_docs(root):
     scenes = 152110 / 152676
     fields_pass8 = 38225 / 54874
     fields = 41431 / 54874
     baseline = 30185 / 54874
     pass7 = 68.29 + .20 + .69 + 3.91 + 1.15 + .23 + 1.332 * (fields_pass8 - baseline)
-    pass8_gains = (
-        6 * (.78 - .60),
-        5.5 * (.90 - .85) * scenes,
-        6.29 * (.75 - .6236),
-        3.70 * (.35 - .20),
+    pass8 = pass7 + (
+        6 * (.78 - .60)
+        + 5.5 * (.90 - .85) * scenes
+        + 6.29 * (.75 - .6236)
+        + 3.70 * (.35 - .20)
     )
-    previous = pass7 + sum(pass8_gains)
+    previous = pass8 + (
+        2 * (.97 - .95)
+        + 2.5 * (.98 - .90)
+        + 1.332 * (fields - fields_pass8)
+        + 6.29 * (.85 - .75)
+        + 3.70 * (.41 - .35)
+    )
     gains = (
-        2 * (.97 - .95),
-        2.5 * (.98 - .90),
-        1.332 * (fields - fields_pass8),
-        6.29 * (.85 - .75),
-        3.70 * (.41 - .35),
+        2.5 * (.99 - .98),
+        2.30 * (.97 - .95),
+        6.29 * (.90 - .85),
+        3.70 * (.45 - .41),
     )
     categories = (
         5 + 3 + 2 * .97,
         6 + 6 + 6 * .78,
-        2 + 2.5 * .98 + 5.5 * .90 * scenes,
-        3.45 + 4.60 * .95 + 2.30 * .85 + 5.75 * .93 + 4.60 * .95 + 2.30 * .95,
-        6.66 * (.70 + .20 * fields) + 3.33 + 6.29 * .85 + 4.995 + 3.70 * .41,
+        2 + 2.5 * .99 + 5.5 * .90 * scenes,
+        3.45 + 4.60 * .95 + 2.30 * .85 + 5.75 * .93 + 4.60 * .95 + 2.30 * .97,
+        6.66 * (.70 + .20 * fields) + 3.33 + 6.29 * .90 + 4.995 + 3.70 * .45,
     )
     current = sum(categories)
-    native_prev = 5 * (.90 + .05 * baseline) + 5 * .95 + 8 * .06
+    native_prev = 5 * (.90 + .05 * baseline) + 5 * .95 + 12 * .20 + 8 * .45
     native_parts = (
         5 * (.90 + .05 * baseline),
         0.0,
         5 * .95,
-        12 * .20,
-        0.0,
-        8 * .45,
+        12 * .40,
+        5 * .30,
+        8 * .50,
         0.0,
     )
     native = sum(native_parts)
@@ -52,9 +56,8 @@ def main():
         raise SystemExit("Displayed Track C2 delta disagrees with gain sum")
     audit = "progress_and_recomp_audit.md"
     for name in ("README.md", "RECOVERY.md", audit):
-        doc = (root / name).read_text(encoding="utf-8")
-        if name == "RECOVERY.md":
-            doc = doc.split("## Recovery estimates", 1)[-1]
+        full_doc = (root / name).read_text(encoding="utf-8")
+        doc = full_doc.split("## Recovery estimates", 1)[-1] if name == "RECOVERY.md" else full_doc
         headline = doc.split("###", 1)[0]
         expected = [
             f"{previous:.2f}%",
@@ -69,7 +72,7 @@ def main():
             expected[-1] = expected[-1].lstrip("+")
             expected.extend(f"| {value:.6f} |" for value in (*gains, *categories, native_parts[0],
                                                              native_parts[2], native_parts[3],
-                                                             native_parts[5]))
+                                                             native_parts[4], native_parts[5]))
             expected.append(f"| **{native:.6f}** |")
             expected.append(f"| **{current:.6f}** |")
             headline += doc.split("## 2. Exact Arithmetic Tables", 1)[-1]
@@ -78,8 +81,28 @@ def main():
         missing = [value for value in expected if value not in headline]
         if missing:
             raise SystemExit(f"{name} missing {missing}")
-    print(f"Pass 8 {previous:.2f}% -> Pass 9 {current:.2f}% (+{sum(gains):.2f}) | "
-          f"C2 {native_prev:.2f}% -> {native:.2f}% (+{native_gain:.2f})")
+        if name == "RECOVERY.md":
+            required = (
+                "5,259", "430", "1,469", "1,083 / 1,084", "99.91%",
+                "12,014,002", "2,866,855", "291,421,643", "708", "plain_hca", "10,416",
+            )
+            missing_metrics = [value for value in required if value not in full_doc]
+            if missing_metrics:
+                raise SystemExit(f"RECOVERY.md missing Pass 10 metrics {missing_metrics}")
+            forbidden = (
+                "| `SyncDefineData` fields typed (`0 / 1,084` runtime values known) | 1,070 / 1,084 | 98.71% |",
+                "`4,829` typed",
+                "`1,899` opaque",
+            )
+            stale = [value for value in forbidden if value in full_doc]
+            if stale:
+                raise SystemExit(f"RECOVERY.md contains stale Pass 9 strings {stale}")
+    return f"Pass 9 {previous:.2f}% -> Pass 10 {current:.2f}% (+{sum(gains):.2f}) | C2 {native_prev:.2f}% -> {native:.2f}% (+{native_gain:.2f})"
+
+
+def main(root=None):
+    base = Path(__file__).resolve().parent if root is None else Path(root)
+    print(verify_docs(base))
 
 
 if __name__ == "__main__":

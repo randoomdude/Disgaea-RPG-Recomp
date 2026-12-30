@@ -1,24 +1,24 @@
 # Progress & Recompilation Audit — Disgaea RPG JP 4.6.4 (Windows DMM)
 
-December 29, 2026 · Recovery Pass 9 · [Project overview](README.md) · [Evidence and reproduction](RECOVERY.md)
+December 29, 2026 · Recovery Pass 10 · [Project overview](README.md) · [Evidence and reproduction](RECOVERY.md)
 
 ## 1. Direct Headline Percentages
 
-| Track | Pass 8 | Pass 9 | What the result measures |
+| Track | Pass 9 | Pass 10 | What the result measures |
 | --- | ---: | ---: | --- |
-| A — Files and assets understood | 77.37% | **78.54%** | Weighted understanding of data, media, declarations and behavior |
+| A — Files and assets understood | 78.54% | **79.07%** | Weighted understanding of data, media, declarations and behavior |
 | B — Independent offline server | Phases 1–5 delivered | Same scope | Feature milestones. Official server parity remains unmeasured |
 | C1 — Custom Windows client | Phases 1–5 delivered | Same scope | Playable offline features. Full playthrough remains unverified |
-| C2 — Native rebuild readiness | 9.87% | **15.39%** | Weighted prerequisites for rebuilding the original client |
+| C2 — Native rebuild readiness | 15.39% | **19.69%** | Weighted prerequisites for rebuilding the original client |
 | Verified original method bodies | 0% | **0%** | 0 verified against 82,515 Assembly-CSharp method declarations |
 
-**Pass 9 added 1.17 percentage points to A and 5.52 percentage points to C2.** The research proved the IL2CPP v31 type-index span layout (+3,206 named fields), expanded API endpoint and delta mapping, attributed 5,854 additional catalog bundles via official `ResourcePath` templates, and compiled two independently verified `.NET 6` C# structural rebuild assemblies (`SceneGraph.dll` across all 70 scenes and `Protocol.dll` across 1,322 DTO classes). **Original verified native method bodies remain 0 / 82,515 (0%).** The tracks overlap, so averaging them would double-count work.
+**Pass 10 added 0.53 percentage points to A and 4.30 percentage points to C2.** The research recovered 484 unambiguous serialized collection element types (`1,083 / 1,084` `SyncDefineData` fields now typed with layout evidence), promoted 430 strongly-typed `T[]` array properties inside `.NET 6` `Protocol.dll`, reconstructed and byte-for-byte verified all `13,893` prefab bundles (`12,014,002` objects, `2,866,855` GameObjects) in streaming `.NET 6` `PrefabGraph.dll`, and built a pure clean-room `.NET 6` CRIWARE container/stream runtime (`AudioVideoRuntime.dll`) achieving 100% parity across `sound.acf`, all `33` streaming sheets, and `op_h.usm`. **Original verified native method bodies remain 0 / 82,515 (0%).** The tracks overlap, so averaging them would double-count work.
 
 ### Phase, pass and track
 
 - A **phase** groups features for the playable offline project. Phase 5 delivered the Battle Hub and endgame modes. Phase 3.5 was a smaller combat milestone.
-- A **pass** records one round of recovery research. Pass 8 covered master data semantics, API types, defaults and UI events. Pass 9 covered IL2CPP v31 `byval_span` declarations, 70-scene object-graph reconstruction (`SceneGraph.dll`), `ResourcePath` bundle attribution, and typed API/DTO protocol compilation (`Protocol.dll`).
-- A **track** follows one goal across those rounds. Pass 9 advanced both A and C2 through compiled structural rebuilds while verified native method bodies stayed flat at 0%.
+- A **pass** records one round of recovery research. Pass 9 covered IL2CPP v31 `byval_span` declarations, 70-scene object-graph reconstruction (`SceneGraph.dll`), `ResourcePath` attribution, and `Protocol.dll`. Pass 10 covered serialized collection element recovery, full 13,893-prefab hierarchy reconstruction (`PrefabGraph.dll`), pure C# CRIWARE container parsing (`AudioVideoRuntime.dll`), and typed `T[]` arrays in `Protocol.dll`.
+- A **track** follows one goal across those rounds. Pass 10 advanced both A and C2 through compiled `.NET 6` structural rebuilds and container runtimes while verified native method bodies stayed flat at 0%.
 
 ## 2. Exact Arithmetic Tables
 
@@ -30,33 +30,33 @@ December 29, 2026 · Recovery Pass 9 · [Project overview](README.md) · [Eviden
 | 6 | 73.55% | +1.74 | `aed4a74` |
 | 7 | 74.67% | +1.12 | `0b5a790` |
 | 8 | 77.37% | +2.70 | `282c454` |
-| 9 | **78.54%** | **+1.17** | `feature/decomp-pass-9` |
+| 9 | 78.54% | +1.17 | `cb7ead0` |
+| 10 | **79.07%** | **+0.53** | `feature/decomp-pass-10` |
 
-Only the following five changes count toward Pass 9.
+Only the following four changes count toward Pass 10.
 
-| Item | Weight | Pass 8 fraction | Pass 9 fraction | Added points |
+| Item | Weight | Pass 9 fraction | Pass 10 fraction | Added points |
 | --- | ---: | ---: | ---: | ---: |
-| A1.1c — Catalog & `ResourcePath` attribution | 2.00 | .95 | .97 | 0.040000 |
-| A3.3b — Full 70-scene object graph & C# `SceneGraph.dll` | 2.50 | .90 | .98 | 0.200000 |
-| A5.5a — Declarations (`f₈ → f₉` measured) | 1.332 | f₈ | f₉ | 0.077822 |
-| A5.5c — API typing, endpoint links & C# `Protocol.dll` | 6.29 | .75 | .85 | 0.629000 |
-| A5.5e — `ResourcePath` templates & typed `SyncDefineDto` | 3.70 | .35 | .41 | 0.222000 |
-| **Total** | | | | **1.168822** |
+| A3.3b — Full 13,893-prefab graph & C# `PrefabGraph.dll` | 2.50 | .98 | .99 | 0.025000 |
+| A4.4f — Pure C# CRIWARE runtime (`AudioVideoRuntime.dll`) | 2.30 | .95 | .97 | 0.046000 |
+| A5.5c — Collection element types & `Protocol.dll` `T[]` arrays | 6.29 | .85 | .90 | 0.314500 |
+| A5.5e — `SyncDefineData` collection types (`1,083 / 1,084` typed) | 3.70 | .41 | .45 | 0.148000 |
+| **Total** | | | | **0.533500** |
 
-Each contribution equals weight × change in fraction. The fractions are judgments about the evidence; the counts below are measurements. Use `s = 152110 / 152676` for scene MonoBehaviour decoding coverage, `f₀ = 30185 / 54874` for the original field baseline, `f₈ = 38225 / 54874` for Pass 8, and `f₉ = 41431 / 54874` for Pass 9.
+Each contribution equals weight × change in fraction. The fractions are judgments about the evidence; the counts below are measurements. Use `s = 152110 / 152676` for scene MonoBehaviour decoding coverage, `f₀ = 30185 / 54874` for the original field baseline, and `f₉ = 41431 / 54874` for named declarations (unchanged in Pass 10 because serialized `Array` nodes do not distinguish `T[]` from `List<T>` inside `declarations.txt`).
 
-| Category | Weight | Pass 9 calculation | Points |
+| Category | Weight | Pass 10 calculation | Points |
 | --- | ---: | --- | ---: |
 | A1 Catalog and dependencies | 10 | 5 + 3 + 2 × .97 | 9.940000 |
 | A2 Master and text tables | 20 | 6 + 6 + 6 × .78 + 2 × 0 | 16.680000 |
-| A3 Scenes and components | 10 | 2 + 2.5 × .98 + 5.5 × .90 × s | 9.381649 |
-| A4 Media and containers | 23 | 3.45 + 4.60 × .95 + 2.30 × .85 + 5.75 × .93 + 4.60 × .95 + 2.30 × .95 | 21.677500 |
-| A5 Declarations, API, state and logic | 37 | 6.66 × (.70 + .20 × f₉) + 3.33 + 6.29 × .85 + 4.995 + 3.70 × .41 + 11.10 × 0 | 20.856187 |
-| **Total** | **100** | **Round once after summing** | **78.535337** |
+| A3 Scenes and components | 10 | 2 + 2.5 × .99 + 5.5 × .90 × s | 9.406649 |
+| A4 Media and containers | 23 | 3.45 + 4.60 × .95 + 2.30 × .85 + 5.75 × .93 + 4.60 × .95 + 2.30 × .97 | 21.723500 |
+| A5 Declarations, API, state and logic | 37 | 6.66 × (.70 + .20 × f₉) + 3.33 + 6.29 × .90 + 4.995 + 3.70 × .45 + 11.10 × 0 | 21.318687 |
+| **Total** | **100** | **Round once after summing** | **79.068837** |
 
 Run `python check_progress.py` to verify both calculations and the published headlines without any game files.
 
-The historical series carries forward the Pass 8 value `77.369198`. Adding the Pass 9 changes (`1.168822`) gives `78.538020`. The 0.002683-point difference from the category sum (`78.535337`) comes from the original Pass 5 rounding. Both methods give **78.54%** today, and both agree with the displayed **+1.17** gain (`78.54 − 77.37`).
+The historical series carries forward the Pass 9 value `78.538020`. Adding the Pass 10 changes (`0.533500`) gives `79.071520`. The 0.002683-point difference from the category sum (`79.068837`) comes from the original Pass 5 rounding. Both methods give **79.07%** today, and both agree with the displayed **+0.53** gain (`79.07 − 78.54`).
 
 ### 2.2 Track B — Independent Local Backend
 
@@ -83,46 +83,47 @@ The **21.17%** Phase 1 estimate predated the client. The [phase table](README.md
 
 ### 2.4 Track C2 — Native Recompilation
 
-| Prerequisite | Weight | Pass 8 fraction | Pass 9 fraction | Points |
+| Prerequisite | Weight | Pass 9 fraction | Pass 10 fraction | Points |
 | --- | ---: | ---: | ---: | ---: |
 | Metadata declarations | 5 | .90 + .05 × f₀ | .90 + .05 × f₀ | 4.637520 |
 | Original native bodies | 60 | 0 | 0 | 0 |
 | Master data round trip | 5 | .95 | .95 | 4.750000 |
-| Unity scene and object rebuild | 12 | 0 | .20 | 2.400000 |
-| Native audio and video runtime | 5 | 0 | 0 | 0 |
-| Protocol research | 8 | .06 | .45 | 3.600000 |
+| Unity scene and object rebuild | 12 | .20 | .40 | 4.800000 |
+| Native audio and video runtime | 5 | 0 | .30 | 1.500000 |
+| Protocol research | 8 | .45 | .50 | 4.000000 |
 | Verified playable parity | 5 | 0 | 0 | 0 |
-| **Total** | **100** | | | **15.387520** |
+| **Total** | **100** | | | **19.687520** |
 
-Track C2 rose from **9.87%** (`9.867520`) to **15.39%** (`15.387520`, **+5.52 percentage points**):
-- **Unity scene and object rebuild (`0 → .20`, +2.40 points):** All 70 scenes (`455,288` objects, `102,749` GameObjects, `950` Transforms + `101,799` RectTransforms, `281` roots, `152,676` MonoBehaviours, `5,098` UI nodes, `348` external entries) are reconstructed and verified byte-for-byte (`46,879,184` bytes, `0` mismatches) by compiled `.NET 6` `SceneGraph.dll`. Eighty percent remains uncredited because prefab instantiation hierarchies, `459` missing-layout components, rendering/physics, and playable Unity project export are not yet built.
-- **Protocol research (`.06 → .45`, +3.12 points):** `4,335 / 5,585` API fields (`77.62%`) and `764 / 846` player-state fields (`90.31%`) are typed, `147 / 341` gameplay endpoints (`43.11%`) are linked to DTOs, `202 / 753` delta fields map to save tables (`+278` `CommonResponse` wrappers), and `.NET 6` `Protocol.dll` compiles and JSON round-trip verifies all `1,322` non-excluded DTO classes (`6,728` properties actively populated non-null including `958` recursive DTO references and `1,899` `JsonElement` payloads, `6,728` `[JsonPropertyName]` keys checked, `1,063` non-redacted `SyncDefineData` fields, `0` fabricated server values). Fifty-five percent remains uncredited because `194` gameplay endpoints remain literal-only, `1,250` API fields are unresolved collection/generic indices, `0 / 1,084` `SyncDefineData` runtime values are confirmed, and live server responses/auth transport stay excluded or unverified.
-- **Metadata declarations** stay frozen at `f₀` (`30,185 / 54,874`), matching Pass 8's rule. **Original native bodies** remain strictly **0 / 82,515 (0%)**; the reconstructed accessors, `SceneGraph.dll`, `Protocol.dll`, and custom battle simulator contribute zero verified original method bodies.
+Track C2 rose from **15.39%** (`15.387520`) to **19.69%** (`19.687520`, **+4.30 percentage points**):
+- **Unity scene and object rebuild (`.20 → .40`, +2.40 points):** In addition to all 70 scenes (`SceneGraph.dll`), all `13,893` prefab bundles (`12,014,002` objects, `2,866,855` GameObjects, `886,167` Transforms + `1,980,688` RectTransforms, `13,918` roots, max depth `343`, `1,399,614` MonoBehaviours / `161,963` target components, `1,195,029` UI nodes) are reconstructed and streaming byte-for-byte round-trip verified (`291,421,643` bytes, `0` mismatches) by `.NET 6` `PrefabGraph.dll`. Sixty percent remains uncredited because rendering/physics/shader pipelines, runtime instantiation, `459` missing-layout scene components, and playable Unity project export are not yet built.
+- **Native audio and video runtime (`0 → .30`, +1.50 points):** Pure clean-room `.NET 6` `AudioVideoRuntime.dll` parses `Sound/sound.acf` (`15` nested tables, `62` rows), all `33` streaming ACB/AWB sheets (`705` cues, `708` `plain_hca` waveforms, `0` `protected_hca`), and `op_h.usm` (`87,634,784` bytes, `10,416` chunks, VP9 `1600×900` `4,059` frames, HCA `48,000 Hz` stereo `6,497,040` samples, `ciph == 0`) with `0` parity mismatches against `audio_video.sqlite3`. Seventy percent remains uncredited because live HCA PCM decoding, VP9 video playback, Unity `AudioSource`/mixer integration, and `2,865` UnityFS `sounds/` bundle streams are not yet built in C#.
+- **Protocol research (`.45 → .50`, +0.40 points):** `484` accepted `< 25061` collection indices promote `430` opaque `JsonElement?` fields in `Protocol.dll` into strongly-typed C# `T[]` arrays (`5,259 / 6,728` properties now typed, `1,062 / 1,063` emitted `SyncDefineData` fields typed including `10` `int[]` and `3` `ulong[]`), all JSON array round-trip verified (`430 / 430`). Fifty percent remains uncredited because `194` gameplay endpoints remain literal-only, `1,469` DTO fields remain opaque, `0 / 1,084` `SyncDefineData` runtime values are confirmed, and live server responses/auth transport stay excluded or unverified.
+- **Metadata declarations** stay frozen at `f₀` (`30,185 / 54,874`), matching Passes 8–9. **Original native bodies** remain strictly **0 / 82,515 (0%)**.
 
 ### 2.5 Sensitivity
 
-Removing the new Pass 9 API/protocol credit (`A5.5c`) reduces A by 0.63 points to 77.91%. Removing all five Pass 9 Track A gains returns A to 77.37%. Removing both Pass 9 C2 structural rebuild credits returns C2 to 9.87%. A ten-point increase in verified native body coverage would add six points to C2 under the current weighting. These are scenarios, not confidence intervals.
+Removing the Pass 10 API/collection credit (`A5.5c`) reduces A by 0.31 points to 78.75%. Removing all four Pass 10 Track A gains returns A to 78.54%. Removing the three Pass 10 C2 credits returns C2 to 15.39%. A ten-point increase in verified native body coverage would add six points to C2 under the current weighting. These are scenarios, not confidence intervals.
 
 ## 3. Verified Raw Facts Used
 
 | Evidence | Observed result | Scope limit |
 | --- | --- | --- |
-| Declarations (`byval_span`) | 41,431 / 54,874 named fields (75.50%), 65,392 / 82,515 signatures (79.25%), 10,807 inferred indices | 0 disagreements across 6,834 corroborations; 0 native bodies |
-| 70-scene object graph & `SceneGraph.dll` | 455,288 objects, 102,749 GameObjects ↔ 102,749 Transforms/RectTransforms, 281 roots, 46,879,184-byte C# round-trip | Static structural rebuild; 459 missing-layout MonoBehaviours, 87 GameObjects / 6 classes / 1 path redacted |
-| `ResourcePath` bundle crosswalk | 824 path templates (823 `ResourcePath` + 1 other), 20,880 / 57,040 bundles matched (+5,854 newly attributed → 35,772 combined), 4,282 master entity links | 21,268 catalog bundles remain unattributed |
-| API/DTO catalog & `Protocol.dll` | 4,335 / 5,585 API fields (77.62%), 764 / 846 player fields (90.31%), 147 / 341 gameplay endpoints linked, 1,322 C# DTO classes / 6,728 properties round-tripped | 194 literal-only endpoints, 1,250 unresolved API fields, 0 confirmed server runtime values |
-| Master relationships & `SyncDefineData` | 527 of 581 unresolved links mapped to `m_towerenemy.id`, 54 orphans; 1,070 / 1,084 `SyncDefineData` fields typed (`1,063` emitted in C#, `15 + 6` privacy-omitted) | 78 enum comparisons over 56 columns include 5 disjoint results; 0 runtime values |
-| Media, UI & audio | 57,040 bundles inventoried, 33,959 image bundles audited, 19,472 unencrypted HCA waveforms, 14,430 AnimatorControllers traced, 81,392 / 89,066 persistent calls matched | Static container and wiring audits do not prove runtime playback |
+| Serialized collection elements | 484 accepted indices (`0` ambiguous, `17` unmapped, `19` privacy-filtered); 1,349 game / 386 API / 41 player / 13 `SyncDefineData` fields (`1,083 / 1,084` typed) | `array_or_list` only (`T[]` vs `List<T>` stays unguessed in declarations) |
+| 13,893-prefab graph & `PrefabGraph.dll` | 12,014,002 objects, 2,866,855 GameObjects, 13,918 roots, max depth 343, 1,195,029 UI nodes, 291,421,643-byte streaming C# round-trip | Static hierarchy rebuild; 1,163 GO names / 651 bundle paths redacted |
+| Pure C# CRIWARE runtime (`AudioVideoRuntime.dll`) | 15 ACF tables / 62 rows, 33 streaming sheets / 705 cues / 708 `plain_hca` (`0` `protected_hca`), `op_h.usm` 10,416 chunks, `0` parity mismatches | Container/header parsing only; no PCM/VP9 decode or media extraction |
+| Upgraded `Protocol.dll` & API catalog | 1,322 classes, 6,728 properties (`5,259` typed = `3,871` scalar/string + `958` DTO refs + `430` `T[]` arrays; `1,469` opaque); `1,062 / 1,063` emitted `SyncDefineData` typed | 194 literal-only endpoints, 0 confirmed server runtime values |
+| 70-scene object graph & `SceneGraph.dll` | 455,288 objects, 102,749 GameObjects, 281 roots, 46,879,184-byte C# round-trip | Static structural rebuild; 459 missing-layout MonoBehaviours |
+| Declarations & `ResourcePath` crosswalk | 41,431 / 54,874 named fields (75.50%), 65,392 / 82,515 signatures (79.25%), 35,772 / 57,040 bundles attributed | 0 native method bodies; 21,268 bundles unattributed |
 
 See [measured coverage](RECOVERY.md#measured-coverage) and [reproduction commands](RECOVERY.md#reproduce). Local databases, compiled DLLs and game files stay outside Git.
 
 ## 4. Biggest Remaining Unknowns / Blockers
 
 1. **Native logic.** No verified original method bodies (`0 / 82,515`). This category alone carries 60 C2 points.
-2. **Runtime behavior.** Static scene graphs and UI links cannot prove runtime event ordering, dynamic prefab instantiation, animation playback or original combat formulas.
-3. **Server state & wire payloads.** Typed DTOs and `Protocol.dll` leave `SyncDefineData` runtime constants, response payload contents, `194` literal-only routes and reward rules uncertain.
+2. **Runtime behavior & rendering.** Static scene/prefab graphs and UI links cannot prove runtime event ordering, shader/rendering pipelines, dynamic instantiation, animation curves or original combat formulas.
+3. **Media playback & server state.** Container parsing leaves live HCA/VP9 decoding, `SyncDefineData` runtime constants, `194` literal-only routes, and reward rules unverified.
 4. **Playable coverage.** Record a complete offline playthrough and reassess each backend and client category against documented criteria.
 
 ## 5. Bottom-Line Takeaway
 
-Pass 9 pushes Track A to **78.54%** (+1.17 points) and gives Track C2 its first verified structural rebuild gains to **15.39%** (+5.52 points) via compiled `.NET 6` `SceneGraph.dll` and `Protocol.dll`. **Original verified native method bodies remain 0 / 82,515 (0%).** The offline project has delivered its planned Phases 1–5 independently.
+Pass 10 raises Track A to **79.07%** (+0.53 points) and Track C2 to **19.69%** (+4.30 points) via `PrefabGraph.dll` across all 13,893 prefabs, clean-room C# `AudioVideoRuntime.dll` across `StreamingAssets`, and 430 strongly-typed `T[]` arrays in `Protocol.dll`. **Original verified native method bodies remain 0 / 82,515 (0%).** The offline project has delivered its planned Phases 1–5 independently.

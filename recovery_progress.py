@@ -1,6 +1,7 @@
 """Calculate measured progress on the pinned DMM 4.6.4 snapshot."""
 from collections import defaultdict
 from contextlib import closing
+import csv
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -72,6 +73,16 @@ def _require_nonneg_int(mapping, key, message):
             or mapping[key] < 0):
         raise ValueError(message)
     return mapping[key]
+
+
+def _strict_json_equal(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_strict_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_strict_json_equal(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def default_counts(checks):
@@ -660,21 +671,29 @@ def collect():
             pb_keys = ('api_classes', 'player_state_classes', 'sync_define_classes',
                        'total_classes', 'compiler_generated_skipped', 'total_fields',
                        'typed_fields', 'scalar_string_fields', 'dto_ref_fields',
-                       'opaque_json_fields', 'sync_define_fields_emitted',
-                       'sync_define_redacted_omitted', 'sync_define_filtered_omitted',
-                       'roundtrip_verified_classes', 'roundtrip_verified_fields',
-                       'roundtrip_verified_dto_refs', 'roundtrip_verified_opaque',
+                       'typed_array_fields', 'opaque_json_fields', 'sync_define_fields_emitted',
+                       'sync_define_typed_fields', 'sync_define_redacted_omitted',
+                       'sync_define_filtered_omitted', 'roundtrip_verified_classes',
+                       'roundtrip_verified_fields', 'roundtrip_verified_dto_refs',
+                       'roundtrip_verified_arrays', 'roundtrip_verified_opaque',
                        'json_property_names_verified')
             pb = {k: _require_nonneg_int(report, k, msg) for k in pb_keys}
+            collections_path = DEST / 'collections_summary.json'
+            if (collections_path.is_file()
+                    and report.get('collections_sha256') != sha(collections_path.read_bytes())):
+                raise ValueError(msg)
             if (pb['api_classes'] + pb['player_state_classes'] + pb['sync_define_classes']
                     != pb['total_classes']
-                    or pb['scalar_string_fields'] + pb['dto_ref_fields'] != pb['typed_fields']
+                    or pb['scalar_string_fields'] + pb['dto_ref_fields']
+                    + pb['typed_array_fields'] != pb['typed_fields']
                     or pb['typed_fields'] + pb['opaque_json_fields'] != pb['total_fields']
                     or pb['roundtrip_verified_classes'] != pb['total_classes']
                     or pb['roundtrip_verified_fields'] != pb['total_fields']
                     or pb['roundtrip_verified_dto_refs'] != pb['dto_ref_fields']
+                    or pb['roundtrip_verified_arrays'] != pb['typed_array_fields']
                     or pb['roundtrip_verified_opaque'] != pb['opaque_json_fields']
                     or pb['json_property_names_verified'] != pb['total_fields']
+                    or pb['sync_define_typed_fields'] > pb['sync_define_fields_emitted']
                     or ('semantics' in out and (
                         pb['sync_define_redacted_omitted']
                         != out['semantics']['sync_define_names_redacted']
@@ -683,6 +702,289 @@ def collect():
                         != out['semantics']['sync_define_fields']))):
                 raise ValueError(msg)
             out['protocol_build'] = {**pb, 'dll_sha256': dll_sha}
+        collections = DEST / 'collections_summary.json'
+        if collections.exists():
+            report = json.loads(collections.read_text())
+            msg = 'Collections catalog/metadata mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('declarations_sha256') != decl.get('declarations_sha256')
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            evidence_path = DEST / 'field_evidence.csv'
+            if not evidence_path.is_file() or report.get('evidence_sha256') != sha(evidence_path.read_bytes()):
+                raise ValueError(msg)
+            col_keys = ('accepted_collection_indices', 'ambiguous_collection_indices',
+                        'unmapped_wire_indices', 'skipped_uint8_indices',
+                        'filtered_collection_indices', 'layouts_scanned',
+                        'game_fields_covered', 'api_fields_covered',
+                        'player_state_fields_covered', 'sync_define_fields_covered',
+                        'sync_define_total_typed_with_collections', 'field_uses_matched',
+                        'field_uses_stored', 'field_uses_filtered')
+            col = {k: _require_nonneg_int(report, k, msg) for k in col_keys}
+            if (col['ambiguous_collection_indices'] != 0
+                    or col['layouts_scanned'] != out['layouts']
+                    or col['field_uses_stored'] + col['field_uses_filtered']
+                    != col['field_uses_matched']
+                    or ('semantics' in out and (
+                        col['sync_define_total_typed_with_collections']
+                        != out['semantics']['sync_define_typed'] + col['sync_define_fields_covered']
+                        or col['sync_define_total_typed_with_collections']
+                        > out['semantics']['sync_define_fields']))):
+                raise ValueError(msg)
+            col_db_path = DEST / 'collections.sqlite3'
+            col_csv_path = DEST / 'collection_elements.csv'
+            if not col_db_path.is_file() or not col_csv_path.is_file():
+                raise ValueError(msg)
+            with closing(sqlite3.connect(col_db_path.resolve().as_uri() + '?mode=ro', uri=True)) as col_db:
+                col_db.execute('PRAGMA query_only=ON')
+                expected_col_src = [(code['dmm_catalog'], code['dmm_metadata_sha256'],
+                                     code['version'], decl.get('declarations_sha256'),
+                                     report.get('evidence_sha256'))]
+                if (col_db.execute('SELECT catalog,metadata,version,declarations_sha256,evidence_sha256 FROM source'
+                                   ).fetchall() != expected_col_src
+                        or col_db.execute(
+                            'SELECT count(*) FROM collection_types WHERE is_accepted NOT IN (0, 1) OR is_accepted IS NULL'
+                        ).fetchone()[0] != 0
+                        or col_db.execute(
+                            "SELECT count(*) FROM collection_types WHERE is_accepted = 1 AND (element_type IS NULL OR trim(element_type) = '')"
+                        ).fetchone()[0] != 0):
+                    raise ValueError(msg)
+                accepted_rows = col_db.execute(
+                    'SELECT type_index, element_type FROM collection_types WHERE is_accepted = 1'
+                ).fetchall()
+                accepted_map = dict(accepted_rows)
+                if (len(accepted_rows) != len(accepted_map)
+                        or len(accepted_map) != col['accepted_collection_indices']
+                        or col_db.execute('SELECT count(*) FROM collection_field_uses').fetchone()[0]
+                        != col['field_uses_stored']):
+                    raise ValueError(msg)
+                scope_counts = dict(col_db.execute(
+                    'SELECT scope, count(*) FROM collection_field_uses GROUP BY scope'
+                ).fetchall())
+                if (scope_counts.get('assembly_csharp', 0) != col['game_fields_covered']
+                        or scope_counts.get('api', 0) != col['api_fields_covered']
+                        or scope_counts.get('player_state', 0) != col['player_state_fields_covered']
+                        or scope_counts.get('sync_define', 0) != col['sync_define_fields_covered']):
+                    raise ValueError(msg)
+            expected_col_header = ['type_index', 'wire_element_type', 'element_type',
+                                   'container_kind', 'witness_count', 'game_fields',
+                                   'api_fields', 'player_state_fields', 'sync_define_fields']
+            with col_csv_path.open(encoding='utf-8-sig', newline='') as stream:
+                reader = csv.DictReader(stream)
+                if reader.fieldnames != expected_col_header:
+                    raise ValueError(msg)
+                csv_rows = list(reader)
+            try:
+                csv_pairs = {(int(r['type_index']), r['element_type']) for r in csv_rows}
+            except (TypeError, ValueError) as exc:
+                raise ValueError(msg) from exc
+            if len(csv_rows) != col['accepted_collection_indices'] or csv_pairs != set(accepted_map.items()):
+                raise ValueError(msg)
+            out['collections'] = col
+        prefab_graph = DEST / 'prefab_graph_summary.json'
+        if prefab_graph.exists():
+            report = json.loads(prefab_graph.read_text())
+            msg = 'Prefab graph catalog/metadata mismatch or errors'
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []):
+                raise ValueError(msg)
+            ui_nodes = report.get('ui_nodes')
+            if not isinstance(ui_nodes, dict):
+                raise ValueError(msg)
+            ui_canvases = _require_nonneg_int(ui_nodes, 'Canvas', msg)
+            ui_groups = _require_nonneg_int(ui_nodes, 'CanvasGroup', msg)
+            ui_cameras = _require_nonneg_int(ui_nodes, 'Camera', msg)
+            ui_animators = _require_nonneg_int(ui_nodes, 'Animator', msg)
+            ui_total = _require_nonneg_int(ui_nodes, 'total', msg)
+            if ui_canvases + ui_groups + ui_cameras + ui_animators != ui_total:
+                raise ValueError(msg)
+            pg_keys = ('bundles', 'script_bearing_bundles', 'zero_go_bundles', 'total_objects',
+                       'unique_object_types', 'game_objects', 'transforms', 'rect_transforms',
+                       'components', 'roots', 'max_depth', 'monobehaviours',
+                       'target_monobehaviours', 'redacted_game_objects',
+                       'empty_named_game_objects', 'redacted_bundle_paths', 'read_errors',
+                       'parent_child_mismatches', 'cycles', 'component_backref_mismatches',
+                       'target_parity_mismatches', 'csharp_roundtrip_bytes',
+                       'csharp_verified_bundles', 'csharp_verified_game_objects',
+                       'csharp_verified_monobehaviours')
+            pg = {k: _require_nonneg_int(report, k, msg) for k in pg_keys}
+            dll_sha = report.get('csharp_dll_sha256')
+            pg_verified_path = DEST / 'prefab_graph/verified.json'
+            pg_dll_path = DEST / 'prefab_graph/PrefabGraph.dll'
+            if (not isinstance(dll_sha, str) or not dll_sha
+                    or not pg_verified_path.is_file() or not pg_dll_path.is_file()):
+                raise ValueError(msg)
+            pg_ver = json.loads(pg_verified_path.read_text())
+            if (not isinstance(pg_ver, dict)
+                    or pg_ver.get('catalog') != code['dmm_catalog']
+                    or pg_ver.get('metadata') != code['dmm_metadata_sha256']
+                    or pg_ver.get('version') != code['version']
+                    or pg_ver.get('dll_sha256') != dll_sha
+                    or sha(pg_dll_path.read_bytes()) != dll_sha
+                    or _require_nonneg_int(pg_ver, 'roundtrip_bytes', msg) != pg['csharp_roundtrip_bytes']
+                    or _require_nonneg_int(pg_ver, 'bundles', msg) != pg['bundles']
+                    or _require_nonneg_int(pg_ver, 'game_objects', msg) != pg['game_objects']
+                    or _require_nonneg_int(pg_ver, 'transforms', msg) != pg['transforms']
+                    or _require_nonneg_int(pg_ver, 'rect_transforms', msg) != pg['rect_transforms']
+                    or _require_nonneg_int(pg_ver, 'roots', msg) != pg['roots']
+                    or _require_nonneg_int(pg_ver, 'max_depth', msg) != pg['max_depth']
+                    or _require_nonneg_int(pg_ver, 'monobehaviours', msg) != pg['monobehaviours']
+                    or _require_nonneg_int(pg_ver, 'target_monobehaviours', msg) != pg['target_monobehaviours']):
+                raise ValueError(msg)
+            bundle_cols = {r[1] for r in db.execute('PRAGMA assets.table_info(bundles)')}
+            if 'digest' not in bundle_cols:
+                raise ValueError(msg)
+            prefab_rows = db.execute(
+                "SELECT bundle, digest FROM assets.bundles WHERE bundle LIKE 'prefabs/%' ORDER BY bundle"
+            ).fetchall()
+            expected_pm_sha = sha(json.dumps(
+                [[i, b, d] for i, (b, d) in enumerate(prefab_rows)],
+                separators=(',', ':'),
+            ).encode('utf-8'))
+            if report.get('prefabs_manifest_sha256') != expected_pm_sha:
+                raise ValueError(msg)
+            pg_db_path = DEST / 'prefab_graph.sqlite3'
+            pg_csv_path = DEST / 'prefab_hierarchy_summary.csv'
+            if not pg_db_path.is_file() or not pg_csv_path.is_file():
+                raise ValueError(msg)
+            with closing(sqlite3.connect(pg_db_path.resolve().as_uri() + '?mode=ro', uri=True)) as pg_db:
+                pg_db.execute('PRAGMA query_only=ON')
+                expected_pg_src = [(code['dmm_catalog'], code['dmm_metadata_sha256'],
+                                    code['version'], report.get('prefabs_manifest_sha256'))]
+                if pg_db.execute('SELECT catalog,metadata,version,prefabs_manifest_sha256 FROM source'
+                                 ).fetchall() != expected_pg_src:
+                    raise ValueError(msg)
+                expected_agg = (
+                    pg['bundles'], pg['total_objects'], pg['game_objects'], pg['transforms'],
+                    pg['rect_transforms'], pg['components'], pg['roots'], pg['max_depth'],
+                    pg['monobehaviours'], pg['target_monobehaviours'], ui_canvases, ui_groups,
+                    ui_cameras, ui_animators, pg['redacted_game_objects'],
+                    pg['redacted_bundle_paths'], pg['script_bearing_bundles'],
+                    pg['zero_go_bundles'],
+                )
+                actual_agg = pg_db.execute("""
+                    SELECT count(*), coalesce(sum(total_objects),0), coalesce(sum(game_objects),0),
+                           coalesce(sum(transforms),0), coalesce(sum(rect_transforms),0),
+                           coalesce(sum(components),0), coalesce(sum(roots),0),
+                           coalesce(max(max_depth),0), coalesce(sum(monobehaviours),0),
+                           coalesce(sum(target_monobehaviours),0), coalesce(sum(canvases),0),
+                           coalesce(sum(canvas_groups),0), coalesce(sum(cameras),0),
+                           coalesce(sum(animators),0), coalesce(sum(redacted_game_objects),0),
+                           coalesce(sum(bundle_redacted),0),
+                           coalesce(sum(CASE WHEN target_monobehaviours > 0 THEN 1 ELSE 0 END),0),
+                           coalesce(sum(CASE WHEN game_objects = 0 THEN 1 ELSE 0 END),0)
+                    FROM prefab_bundles
+                """).fetchone()
+                if (actual_agg != expected_agg
+                        or pg_db.execute('SELECT count(*) FROM object_counts').fetchone()[0]
+                        != pg['unique_object_types']):
+                    raise ValueError(msg)
+            expected_pg_header = ['bundle_idx', 'bundle', 'total_objects', 'game_objects',
+                                  'roots', 'max_depth', 'transforms', 'rect_transforms',
+                                  'monobehaviours', 'target_monobehaviours',
+                                  'redacted_game_objects']
+            with pg_csv_path.open(encoding='utf-8-sig', newline='') as stream:
+                reader = csv.DictReader(stream)
+                if reader.fieldnames != expected_pg_header:
+                    raise ValueError(msg)
+                csv_count = 0
+                csv_sums = [0] * 8
+                csv_max_depth = 0
+                sum_cols = ('total_objects', 'game_objects', 'roots', 'transforms',
+                            'rect_transforms', 'monobehaviours', 'target_monobehaviours',
+                            'redacted_game_objects')
+                try:
+                    for row in reader:
+                        csv_count += 1
+                        for idx, col_name in enumerate(sum_cols):
+                            csv_sums[idx] += int(row[col_name])
+                        depth = int(row['max_depth'])
+                        if depth > csv_max_depth:
+                            csv_max_depth = depth
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(msg) from exc
+            if (csv_count != pg['bundles']
+                    or csv_max_depth != pg['max_depth']
+                    or tuple(csv_sums) != (
+                        pg['total_objects'], pg['game_objects'], pg['roots'],
+                        pg['transforms'], pg['rect_transforms'], pg['monobehaviours'],
+                        pg['target_monobehaviours'], pg['redacted_game_objects'],
+                    )):
+                raise ValueError(msg)
+            if (pg['bundles'] != out['prefabs']
+                    or pg['script_bearing_bundles'] > pg['bundles']
+                    or pg['zero_go_bundles'] > pg['bundles']
+                    or pg['game_objects'] != pg['transforms'] + pg['rect_transforms']
+                    or pg['game_objects'] + pg['components'] > pg['total_objects']
+                    or pg['target_monobehaviours'] > pg['monobehaviours']
+                    or pg['read_errors'] != 0
+                    or pg['parent_child_mismatches'] != 0
+                    or pg['cycles'] != 0
+                    or pg['component_backref_mismatches'] != 0
+                    or pg['target_parity_mismatches'] != 0
+                    or pg['csharp_verified_bundles'] != pg['bundles']
+                    or pg['csharp_verified_game_objects'] != pg['game_objects']
+                    or pg['csharp_verified_monobehaviours'] != pg['monobehaviours']
+                    or pg['csharp_roundtrip_bytes'] <= 0
+                    or ('prefab_recovery' in out and (
+                        pg['script_bearing_bundles'] != out['prefab_recovery']['bundles']
+                        or pg['target_monobehaviours'] != out['prefab_recovery']['decoded']))):
+                raise ValueError(msg)
+            out['prefab_graph'] = {
+                **pg,
+                'ui_nodes_total': ui_total,
+                'canvases': ui_canvases,
+                'canvas_groups': ui_groups,
+                'cameras': ui_cameras,
+                'animators': ui_animators,
+                'csharp_dll_sha256': dll_sha,
+            }
+        audio_runtime = DEST / 'audio_runtime_summary.json'
+        if audio_runtime.exists():
+            report = json.loads(audio_runtime.read_text())
+            msg = 'Audio runtime catalog/metadata mismatch or errors'
+            ar_verified_path = DEST / 'audio_runtime/verified.json'
+            ar_dll_path = DEST / 'audio_runtime/AudioVideoRuntime.dll'
+            dll_sha = report.get('dll_sha256') if isinstance(report, dict) else None
+            if (not isinstance(report, dict)
+                    or report.get('catalog') != code['dmm_catalog']
+                    or report.get('metadata') != code['dmm_metadata_sha256']
+                    or report.get('version') != code['version']
+                    or report.get('errors') != []
+                    or not isinstance(dll_sha, str) or not dll_sha
+                    or not ar_verified_path.is_file() or not ar_dll_path.is_file()
+                    or sha(ar_dll_path.read_bytes()) != dll_sha):
+                raise ValueError(msg)
+            ar_ver = json.loads(ar_verified_path.read_text())
+            if not isinstance(ar_ver, dict) or not _strict_json_equal(ar_ver, report):
+                raise ValueError(msg)
+            ar_keys = ('acf_tables', 'acf_rows', 'streaming_sheets', 'streaming_cues',
+                       'streaming_waveforms', 'plain_hca', 'protected_hca', 'usm_size',
+                       'usm_chunks', 'usm_aligned', 'usm_streams', 'usm_chunk_groups',
+                       'usm_hca_ciph', 'parity_mismatches')
+            ar = {k: _require_nonneg_int(report, k, msg) for k in ar_keys}
+            for k in ar_keys:
+                _require_nonneg_int(ar_ver, k, msg)
+            if (ar['plain_hca'] + ar['protected_hca'] != ar['streaming_waveforms']
+                    or ar['protected_hca'] != 0
+                    or ar['usm_aligned'] not in (0, 1)
+                    or ar['usm_hca_ciph'] != 0
+                    or ar['parity_mismatches'] != 0
+                    or ('audio_video' in out and (
+                        ar['acf_tables'] != out['audio_video']['acf_tables']
+                        or ar['acf_rows'] != out['audio_video']['acf_rows']
+                        or ar['streaming_sheets'] != out['audio_video']['streaming_sheets']
+                        or ar['usm_chunks'] != out['audio_video']['usm_chunks']
+                        or ar['usm_size'] != out['audio_video']['usm_size']
+                        or ar['usm_aligned'] != out['audio_video']['usm_aligned']))):
+                raise ValueError(msg)
+            out['audio_runtime'] = {**ar, 'dll_sha256': dll_sha}
         return out
     finally:
         db.close()

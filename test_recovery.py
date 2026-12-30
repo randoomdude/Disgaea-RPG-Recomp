@@ -610,12 +610,13 @@ class ProgressTests(unittest.TestCase):
                          declarations_sha256=decl_sha, errors=[], dll_sha256=pb_dll_sha,
                          api_classes=2, player_state_classes=1, sync_define_classes=1,
                          total_classes=4, compiler_generated_skipped=0, total_fields=5,
-                         typed_fields=3, scalar_string_fields=2, dto_ref_fields=1,
-                         opaque_json_fields=2, sync_define_fields_emitted=2,
+                         typed_fields=4, scalar_string_fields=2, dto_ref_fields=1,
+                         typed_array_fields=1, opaque_json_fields=1,
+                         sync_define_fields_emitted=2, sync_define_typed_fields=2,
                          sync_define_redacted_omitted=0, sync_define_filtered_omitted=0,
                          roundtrip_verified_classes=4, roundtrip_verified_fields=5,
-                         roundtrip_verified_dto_refs=1, roundtrip_verified_opaque=2,
-                         json_property_names_verified=5)
+                         roundtrip_verified_dto_refs=1, roundtrip_verified_arrays=1,
+                         roundtrip_verified_opaque=1, json_property_names_verified=5)
             defaults = (
                 ('ui_trace_summary.json', ui_ok, 'UI trace catalog/metadata mismatch or errors'),
                 ('prefab_summary.json', prefab_ok, 'Prefab recovery catalog/metadata mismatch or errors'),
@@ -873,12 +874,14 @@ class ProgressTests(unittest.TestCase):
                             {**good, 'declarations_sha256': 'stale'},
                             {**good, 'dll_sha256': 'wrong'},
                             {**good, 'total_classes': 5},
-                            {**good, 'typed_fields': 4},
+                            {**good, 'typed_fields': 3},
                             {**good, 'total_fields': 6},
                             {**good, 'roundtrip_verified_classes': 3},
                             {**good, 'roundtrip_verified_fields': 4},
                             {**good, 'roundtrip_verified_dto_refs': 0},
-                            {**good, 'roundtrip_verified_opaque': 1},
+                            {**good, 'roundtrip_verified_arrays': 0},
+                            {**good, 'roundtrip_verified_opaque': 0},
+                            {**good, 'sync_define_typed_fields': 3},
                             {**good, 'json_property_names_verified': 4},
                             {**good, 'sync_define_redacted_omitted': 1},
                             {**good, 'sync_define_filtered_omitted': 1},
@@ -898,6 +901,362 @@ class ProgressTests(unittest.TestCase):
                         self.assertRaisesRegex(ValueError, 'Scene graph catalog/metadata mismatch or errors'):
                     collect()
                 (sg_dir / 'verified.json').write_text(json.dumps(sg_ver_ok))
+
+    def test_pass10_summaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            decl_sha = sha(b'declarations')
+            ev_bytes = b'index,candidate,accepted\n'
+            (base / 'field_evidence.csv').write_bytes(ev_bytes)
+            ev_sha = sha(ev_bytes)
+            (base / 'code.json').write_text(json.dumps(
+                dict(version='4.6.4', dmm_metadata_sha256='metadata', dmm_catalog='catalog',
+                     methods=2, fields=1, dmm_behaviours=0, scenes=0)))
+            (base / 'csharp').mkdir()
+            (base / 'csharp/Recovery.dll').write_bytes(b'dll')
+            (base / 'csharp/verified.json').write_text(json.dumps(
+                dict(metadata='metadata', dll_sha256=sha(b'dll'), checked=264, classes=1,
+                     enums=1, rows=1444743, bytes=1)))
+            (base / 'declarations.txt').write_bytes(b'declarations')
+            (base / 'declarations.json').write_text(json.dumps(
+                dict(metadata='metadata', catalog='catalog', methods=2, fields=1,
+                     declarations_sha256=decl_sha)))
+            assets_db = sqlite3.connect(base / 'assets.sqlite3')
+            try:
+                assets_db.executescript("""
+                    CREATE TABLE source(catalog); INSERT INTO source VALUES('catalog');
+                    CREATE TABLE bundles(bundle, objects, digest);
+                    CREATE TABLE textures(id);
+                    CREATE TABLE layouts(id); INSERT INTO layouts VALUES(1);
+                    CREATE TABLE behaviours(bundle, file_id, script_id, hash, n);
+                    CREATE TABLE scripts(bundle, id, assembly, class, hash);
+                    CREATE VIEW bindings AS SELECT b.*, s.assembly, s.class, 1 AS same_layout
+                        FROM behaviours b LEFT JOIN scripts s ON 0;
+                """)
+                assets_db.executemany('INSERT INTO bundles VALUES(?, 0, ?)',
+                                      [('sounds/bgm/b0', 'd0'), ('prefabs/p0', 'p0'),
+                                       *((f'b{i}', f'd{i}') for i in range(2, 57040))])
+                assets_db.commit()
+            finally:
+                assets_db.close()
+            scenes_db = sqlite3.connect(base / 'scenes.sqlite3')
+            try:
+                scenes_db.executescript("""
+                    CREATE TABLE scenes(scene, path, digest);
+                    CREATE TABLE components(scene, id, assembly, class, status);
+                    CREATE TABLE links(id);
+                    CREATE TABLE events(scene, source, field, file_id, target_class, method);
+                """)
+                scenes_db.commit()
+            finally:
+                scenes_db.close()
+            (base / 'prefab_summary.json').write_text(json.dumps(dict(
+                catalog='catalog', metadata='metadata', errors=[], bundles=1,
+                target_components=1, decoded=1, header_only=0, missing_layout=0,
+                unverified_hash=0, game_components=1, game_decoded=1, ui_event_components=0,
+                event_calls=0, direct_calls=0, inherited_calls=0, resolved_calls=0,
+                null_target_calls=0, unmatched_non_null_calls=0)))
+            (base / 'audio_video_summary.json').write_text(json.dumps(dict(
+                catalog='catalog', version='4.6.4', errors=[], sound_bundles=1,
+                streaming_sound_files=1, acf_tables=1, acf_rows=2, sheets=1,
+                bundle_sheets=0, streaming_sheets=1, cues=1, waveforms=1,
+                unencrypted_hca=1, encrypted_hca=0, other_waveforms=0, anomalies=0,
+                table_counts=dict(waveforms=1, crosswalk=1),
+                crosswalk=dict(total_rows=1, matched=1, missing=0),
+                usm=dict(chunk_count=3, size=96, aligned=1, status='ok'))))
+            (base / 'semantics_summary.json').write_text(json.dumps(dict(
+                catalog='catalog', metadata='metadata', version='4.6.4',
+                declarations_sha256=decl_sha, errors=[], sync_define_fields=3,
+                sync_define_properties=3, sync_define_methods=3, sync_define_typed=2,
+                sync_define_defaults_matched=3, sync_define_families=1,
+                sync_define_runtime_known=0, sync_define_names_redacted=0,
+                sync_define_families_with_redactions=0, populated_enums=1, enums_audited=1,
+                master_tables_scanned=1, master_integer_columns_scanned=1,
+                enum_column_matches=1, enum_unique_columns=1, enum_exact_subsets=1,
+                enum_extra_db_code_matches=0, enum_disjoint_matches=0,
+                relationships_total=1, unresolved_links_total=0,
+                unresolved_resolved_alternate_table=0, unresolved_towerenemy_links=0,
+                unresolved_orphan_links=0, unresolved_sentinel_links=0,
+                gameplay_constants_audited=0)))
+            col_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                          declarations_sha256=decl_sha, evidence_sha256=ev_sha, errors=[],
+                          accepted_collection_indices=2, ambiguous_collection_indices=0,
+                          unmapped_wire_indices=0, skipped_uint8_indices=0,
+                          filtered_collection_indices=0, layouts_scanned=1,
+                          game_fields_covered=2, api_fields_covered=1,
+                          player_state_fields_covered=0, sync_define_fields_covered=1,
+                          sync_define_total_typed_with_collections=3, field_uses_matched=4,
+                          field_uses_stored=4, field_uses_filtered=0)
+            pm_sha = sha(json.dumps([[0, 'prefabs/p0', 'p0']], separators=(',', ':')).encode('utf-8'))
+            pg_dir = base / 'prefab_graph'
+            pg_dir.mkdir()
+            pg_dll = b'synthetic-prefab-graph-dll'
+            (pg_dir / 'PrefabGraph.dll').write_bytes(pg_dll)
+            pg_sha = sha(pg_dll)
+            pg_ver_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                             dll_sha256=pg_sha, roundtrip_bytes=64, bundles=1,
+                             game_objects=2, transforms=1, rect_transforms=1, roots=1,
+                             max_depth=1, monobehaviours=1, target_monobehaviours=1)
+            (pg_dir / 'verified.json').write_text(json.dumps(pg_ver_ok))
+            pg_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                         prefabs_manifest_sha256=pm_sha, errors=[], bundles=1,
+                         script_bearing_bundles=1, zero_go_bundles=0, total_objects=4,
+                         unique_object_types=3, game_objects=2, transforms=1,
+                         rect_transforms=1, components=2, roots=1, max_depth=1,
+                         monobehaviours=1, target_monobehaviours=1, redacted_game_objects=0,
+                         empty_named_game_objects=0, redacted_bundle_paths=0,
+                         read_errors=0, parent_child_mismatches=0, cycles=0,
+                         component_backref_mismatches=0, target_parity_mismatches=0,
+                         csharp_dll_sha256=pg_sha, csharp_roundtrip_bytes=64,
+                         csharp_verified_bundles=1, csharp_verified_game_objects=2,
+                         csharp_verified_monobehaviours=1,
+                         ui_nodes=dict(Canvas=1, CanvasGroup=0, Camera=0, Animator=0, total=1))
+            ar_dir = base / 'audio_runtime'
+            ar_dir.mkdir()
+            ar_dll = b'synthetic-audio-runtime-dll'
+            (ar_dir / 'AudioVideoRuntime.dll').write_bytes(ar_dll)
+            ar_sha = sha(ar_dll)
+            ar_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4', errors=[],
+                         dll_sha256=ar_sha, acf_tables=1, acf_rows=2, streaming_sheets=1,
+                         streaming_cues=1, streaming_waveforms=1, plain_hca=1, protected_hca=0,
+                         usm_size=96, usm_chunks=3, usm_aligned=1, usm_streams=1,
+                         usm_chunk_groups=1, usm_hca_ciph=0, parity_mismatches=0)
+            (ar_dir / 'verified.json').write_text(json.dumps(ar_ok))
+            pb_dir = base / 'protocol'
+            pb_dir.mkdir()
+            pb_dll = b'synthetic-protocol-dll'
+            (pb_dir / 'Protocol.dll').write_bytes(pb_dll)
+            pb_sha = sha(pb_dll)
+            col_bytes = json.dumps(col_ok).encode('utf-8')
+            pb_ok = dict(catalog='catalog', metadata='metadata', version='4.6.4',
+                         declarations_sha256=decl_sha, collections_sha256=sha(col_bytes),
+                         errors=[], dll_sha256=pb_sha, api_classes=2, player_state_classes=1,
+                         sync_define_classes=1, total_classes=4, compiler_generated_skipped=0,
+                         total_fields=6, typed_fields=5, scalar_string_fields=2,
+                         dto_ref_fields=1, typed_array_fields=2, opaque_json_fields=1,
+                         sync_define_fields_emitted=3, sync_define_typed_fields=3,
+                         sync_define_redacted_omitted=0, sync_define_filtered_omitted=0,
+                         roundtrip_verified_classes=4, roundtrip_verified_fields=6,
+                         roundtrip_verified_dto_refs=1, roundtrip_verified_arrays=2,
+                         roundtrip_verified_opaque=1, json_property_names_verified=6)
+            (base / 'collections_summary.json').write_bytes(col_bytes)
+            (base / 'prefab_graph_summary.json').write_text(json.dumps(pg_ok))
+            (base / 'audio_runtime_summary.json').write_text(json.dumps(ar_ok))
+            (base / 'protocol/verified.json').write_text(json.dumps(pb_ok))
+
+            def write_col_sidecars(src=None, elem_rows=None, uses=None, csv_rows=None):
+                col_db_path = base / 'collections.sqlite3'
+                if col_db_path.exists():
+                    col_db_path.unlink()
+                cdb = sqlite3.connect(col_db_path)
+                try:
+                    cdb.executescript("""
+                        CREATE TABLE source(catalog, metadata, version, declarations_sha256, evidence_sha256);
+                        CREATE TABLE collection_types(type_index INTEGER PRIMARY KEY, wire_element_type,
+                            element_type, container_kind, witness_count, is_accepted);
+                        CREATE TABLE collection_field_uses(scope, owner_type, field_name, type_index, element_type);
+                    """)
+                    cdb.execute('INSERT INTO source VALUES(?,?,?,?,?)',
+                                src or ('catalog', 'metadata', '4.6.4', decl_sha, ev_sha))
+                    cdb.executemany('INSERT INTO collection_types VALUES(?,?,?,?,?,?)',
+                                    elem_rows if elem_rows is not None else [
+                                        (10, 'int', 'System.Int32', 'array_or_list', 2, 1),
+                                        (11, 'long', 'System.Int64', 'array_or_list', 1, 1),
+                                    ])
+                    cdb.executemany('INSERT INTO collection_field_uses VALUES(?,?,?,?,?)',
+                                    uses if uses is not None else [
+                                        ('assembly_csharp', 'T1', 'f1', 10, 'System.Int32'),
+                                        ('assembly_csharp', 'T1', 'f2', 11, 'System.Int64'),
+                                        ('api', 'A1', 'f3', 10, 'System.Int32'),
+                                        ('sync_define', 'S1', 'f4', 10, 'System.Int32'),
+                                    ])
+                    cdb.commit()
+                finally:
+                    cdb.close()
+                with (base / 'collection_elements.csv').open('w', encoding='utf-8-sig', newline='') as f:
+                    w = csv.writer(f)
+                    w.writerow(['type_index', 'wire_element_type', 'element_type', 'container_kind',
+                                'witness_count', 'game_fields', 'api_fields', 'player_state_fields',
+                                'sync_define_fields'])
+                    w.writerows(csv_rows if csv_rows is not None else [
+                        [10, 'int', 'System.Int32', 'array_or_list', 2, 1, 1, 0, 1],
+                        [11, 'long', 'System.Int64', 'array_or_list', 1, 1, 0, 0, 0],
+                    ])
+
+            def write_pg_sidecars(src=None, bundles_rows=None, obj_types=3, csv_rows=None):
+                pg_db_path = base / 'prefab_graph.sqlite3'
+                if pg_db_path.exists():
+                    pg_db_path.unlink()
+                pdb = sqlite3.connect(pg_db_path)
+                try:
+                    pdb.executescript("""
+                        CREATE TABLE source(catalog, metadata, version, prefabs_manifest_sha256);
+                        CREATE TABLE prefab_bundles(bundle_idx, bundle, digest, total_objects, game_objects,
+                            roots, max_depth, transforms, rect_transforms, components, monobehaviours,
+                            target_monobehaviours, canvases, canvas_groups, cameras, animators,
+                            redacted_game_objects, bundle_redacted);
+                        CREATE TABLE object_counts(type_name, count);
+                    """)
+                    pdb.execute('INSERT INTO source VALUES(?,?,?,?)',
+                                src or ('catalog', 'metadata', '4.6.4', pm_sha))
+                    pdb.executemany('INSERT INTO prefab_bundles VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                                    bundles_rows if bundles_rows is not None else [
+                                        (0, 'prefabs/p0', 'p0', 4, 2, 1, 1, 1, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0),
+                                    ])
+                    pdb.executemany('INSERT INTO object_counts VALUES(?,?)',
+                                    [(f'Type{i}', 1) for i in range(obj_types)])
+                    pdb.commit()
+                finally:
+                    pdb.close()
+                with (base / 'prefab_hierarchy_summary.csv').open('w', encoding='utf-8', newline='') as f:
+                    w = csv.writer(f)
+                    w.writerow(['bundle_idx', 'bundle', 'total_objects', 'game_objects', 'roots',
+                                'max_depth', 'transforms', 'rect_transforms', 'monobehaviours',
+                                'target_monobehaviours', 'redacted_game_objects'])
+                    w.writerows(csv_rows if csv_rows is not None else [
+                        [0, 'prefabs/p0', 4, 2, 1, 1, 1, 1, 1, 1, 0],
+                    ])
+
+            write_col_sidecars()
+            write_pg_sidecars()
+            with patch('recovery_progress.DEST', base), patch('recovery_progress.OUT', base), \
+                    patch('recovery_progress.callback_map',
+                          return_value=dict(direct_calls=0, inherited_calls=0, resolved_calls=0,
+                                            null_target_calls=0)):
+                result = collect()
+                self.assertEqual(result['collections']['accepted_collection_indices'], 2)
+                self.assertEqual(result['prefab_graph']['csharp_roundtrip_bytes'], 64)
+                self.assertEqual(result['audio_runtime']['plain_hca'], 1)
+                self.assertEqual(result['protocol_build']['typed_array_fields'], 2)
+                checks = (
+                    ('collections_summary.json', col_ok, 'Collections catalog/metadata mismatch or errors', [
+                        {**col_ok, 'evidence_sha256': 'stale'},
+                        {**col_ok, 'ambiguous_collection_indices': 1},
+                        {**col_ok, 'layouts_scanned': 2},
+                        {**col_ok, 'field_uses_filtered': 1},
+                        {**col_ok, 'sync_define_total_typed_with_collections': 2},
+                    ]),
+                    ('prefab_graph_summary.json', pg_ok, 'Prefab graph catalog/metadata mismatch or errors', [
+                        {**pg_ok, 'prefabs_manifest_sha256': 'stale'},
+                        {**pg_ok, 'bundles': 2},
+                        {**pg_ok, 'game_objects': 3},
+                        {**pg_ok, 'cycles': 1},
+                        {**pg_ok, 'target_monobehaviours': 0},
+                        {**pg_ok, 'csharp_dll_sha256': 'wrong'},
+                        {**pg_ok, 'csharp_roundtrip_bytes': 0},
+                        {**pg_ok, 'ui_nodes': {**pg_ok['ui_nodes'], 'total': 2}},
+                    ]),
+                    ('audio_runtime_summary.json', ar_ok, 'Audio runtime catalog/metadata mismatch or errors', [
+                        {**ar_ok, 'dll_sha256': 'wrong'},
+                        {**ar_ok, 'protected_hca': 1},
+                        {**ar_ok, 'plain_hca': 0},
+                        {**ar_ok, 'usm_hca_ciph': 1},
+                        {**ar_ok, 'parity_mismatches': 1},
+                        {**ar_ok, 'streaming_sheets': 2},
+                    ]),
+                    ('protocol/verified.json', pb_ok, 'Protocol build metadata/digest mismatch or errors', [
+                        {**pb_ok, 'collections_sha256': 'stale'},
+                        {**pb_ok, 'typed_array_fields': 1},
+                        {**pb_ok, 'roundtrip_verified_arrays': 1},
+                        {**pb_ok, 'sync_define_typed_fields': 4},
+                    ]),
+                )
+                for fn, good, regex, bad_list in checks:
+                    for idx, bad in enumerate(bad_list):
+                        (base / 'collections_summary.json').write_bytes(col_bytes)
+                        (base / 'prefab_graph_summary.json').write_text(json.dumps(pg_ok))
+                        (base / 'audio_runtime_summary.json').write_text(json.dumps(ar_ok))
+                        (base / 'protocol/verified.json').write_text(json.dumps(pb_ok))
+                        bad_bytes = json.dumps(bad).encode('utf-8')
+                        (base / fn).write_bytes(bad_bytes)
+                        if fn == 'collections_summary.json':
+                            (base / 'protocol/verified.json').write_text(
+                                json.dumps({**pb_ok, 'collections_sha256': sha(bad_bytes)}))
+                        with self.subTest(file=fn, case=idx), self.assertRaisesRegex(ValueError, regex):
+                            collect()
+                # Reset summaries before mandatory sidecar and type-drift negative checks.
+                (base / 'collections_summary.json').write_bytes(col_bytes)
+                (base / 'prefab_graph_summary.json').write_text(json.dumps(pg_ok))
+                (base / 'audio_runtime_summary.json').write_text(json.dumps(ar_ok))
+                (base / 'audio_runtime/verified.json').write_text(json.dumps(ar_ok))
+                (base / 'protocol/verified.json').write_text(json.dumps(pb_ok))
+
+                for missing in ('field_evidence.csv', 'collections.sqlite3', 'collection_elements.csv'):
+                    path = base / missing
+                    backup = path.read_bytes()
+                    path.unlink()
+                    try:
+                        with self.subTest(missing=missing), \
+                                self.assertRaisesRegex(ValueError, 'Collections catalog/metadata mismatch or errors'):
+                            collect()
+                    finally:
+                        path.write_bytes(backup)
+                write_col_sidecars(src=('catalog', 'metadata', '4.6.4', decl_sha, 'stale-ev'))
+                with self.subTest(case='col_source_pin'), \
+                        self.assertRaisesRegex(ValueError, 'Collections catalog/metadata mismatch or errors'):
+                    collect()
+                write_col_sidecars(csv_rows=[[10, 'int', 'System.Int32', 'array_or_list', 2, 1, 1, 0, 1]])
+                with self.subTest(case='col_csv_count'), \
+                        self.assertRaisesRegex(ValueError, 'Collections catalog/metadata mismatch or errors'):
+                    collect()
+                write_col_sidecars()
+
+                for missing in ('prefab_graph.sqlite3', 'prefab_hierarchy_summary.csv'):
+                    path = base / missing
+                    backup = path.read_bytes()
+                    path.unlink()
+                    try:
+                        with self.subTest(missing=missing), \
+                                self.assertRaisesRegex(ValueError, 'Prefab graph catalog/metadata mismatch or errors'):
+                            collect()
+                    finally:
+                        path.write_bytes(backup)
+                write_pg_sidecars(bundles_rows=[
+                    (0, 'prefabs/p0', 'p0', 5, 2, 1, 1, 1, 1, 2, 1, 1, 1, 0, 0, 0, 0, 0),
+                ])
+                with self.subTest(case='pg_db_agg'), \
+                        self.assertRaisesRegex(ValueError, 'Prefab graph catalog/metadata mismatch or errors'):
+                    collect()
+                write_pg_sidecars(csv_rows=[])
+                with self.subTest(case='pg_csv_count'), \
+                        self.assertRaisesRegex(ValueError, 'Prefab graph catalog/metadata mismatch or errors'):
+                    collect()
+                write_pg_sidecars()
+
+                for key, drift in (('usm_aligned', True), ('protected_hca', False), ('streaming_sheets', 1.0)):
+                    (base / 'audio_runtime/verified.json').write_text(json.dumps({**ar_ok, key: drift}))
+                    with self.subTest(audio_drift=key), \
+                            self.assertRaisesRegex(ValueError, 'Audio runtime catalog/metadata mismatch or errors'):
+                        collect()
+                (base / 'audio_runtime/verified.json').write_text(json.dumps(ar_ok))
+
+                adb = sqlite3.connect(base / 'assets.sqlite3')
+                try:
+                    adb.execute('ALTER TABLE bundles DROP COLUMN digest')
+                    adb.commit()
+                finally:
+                    adb.close()
+                with self.subTest(case='missing_assets_digest_col'), \
+                        self.assertRaisesRegex(ValueError, 'Prefab graph catalog/metadata mismatch or errors'):
+                    collect()
+
+    def test_check_progress_rejects_stale_recovery_rows(self):
+        import check_progress
+        repo = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            for name in ('README.md', 'RECOVERY.md', 'progress_and_recomp_audit.md'):
+                (base / name).write_text((repo / name).read_text(encoding='utf-8'), encoding='utf-8')
+            self.assertIn('Pass 10 79.07%', check_progress.verify_docs(base))
+            clean = (base / 'RECOVERY.md').read_text(encoding='utf-8')
+            for stale in (
+                '| `SyncDefineData` fields typed (`0 / 1,084` runtime values known) | 1,070 / 1,084 | 98.71% |',
+                '`4,829` typed',
+                '`1,899` opaque',
+            ):
+                (base / 'RECOVERY.md').write_text(clean + '\n' + stale + '\n', encoding='utf-8')
+                with self.subTest(stale=stale), self.assertRaises(SystemExit):
+                    check_progress.verify_docs(base)
 
     def test_default_totals(self):
         self.assertEqual(default_counts(dict(numeric_defaults=3))['all_defaults'], 3)

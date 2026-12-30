@@ -41,6 +41,22 @@ class CatalogTests(unittest.TestCase):
                         "import sys, recover_api_catalog; assert 'UnityPy' not in sys.modules"],
                        check=True, cwd=Path(api.__file__).parent)
 
+    def test_getpass_username_is_filtered(self):
+        with patch.dict(os.environ, USERNAME='LocalExample', USER='ShellExample'), \
+                patch.object(Path, 'home', return_value=Path('HomeExample')), \
+                patch('getpass.getuser', return_value='LoginExample'):
+            users = api.usernames()
+            self.assertEqual(users, {'localexample', 'shellexample', 'homeexample', 'loginexample'})
+            with self.assertRaises(ValueError):
+                api.validate_text('prefix_LOGINexample_suffix', users)
+
+    def test_unavailable_getpass_preserves_other_usernames(self):
+        for error in (OSError, KeyError):
+            with self.subTest(error=error), patch('getpass.getuser', side_effect=error), \
+                    patch.dict(os.environ, USERNAME='LocalExample'):
+                self.assertIsNone(api._getpass_user())
+                self.assertIn('localexample', api.usernames())
+
     def test_accepted_only_and_resolution(self):
         accepted = api.inferences(b'\xef\xbb\xbfindex,candidate,accepted\n7,PlayerData,True\n'
                                   b'8,Other,False\n9,Token,True\n10,Type#99,True\n'
