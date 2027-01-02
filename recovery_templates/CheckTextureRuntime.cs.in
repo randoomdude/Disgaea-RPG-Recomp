@@ -1,0 +1,350 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Text;
+using System.Text.Json;
+using Recovered.TextureRuntime;
+using static Recovered.TextureRuntime.TexCheck;
+
+internal static class CheckTextureRuntime
+{
+    static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+
+    sealed record ExpectedTex(long PathId, int Width, int Height, int Format);
+    sealed record ContainerEntry(byte Domain, bool IsBundle, string RelPath, ExpectedTex[] Expected);
+
+    sealed class ContainerResult
+    {
+        public byte Domain;
+        public int Total;
+        public int UncrunchedDecoded;
+        public int CrunchedValidated;
+        public int EmptyTextures;
+        public int CrnHeaderCrcOk;
+        public int CrnHeaderCrcBad;
+        public int CrnDataCrcOk;
+        public int CrnDataCrcBad;
+        public int ParityMismatches;
+        public long TotalPixelsDecoded;
+        public Dictionary<int, int> FormatCounts = new();
+        public List<byte[]> RgbaDigests = new();
+    }
+
+    static string ReadLenString(BinaryReader br)
+    {
+        int n = br.ReadInt32();
+        Require(n >= 0 && n <= 4096);
+        return Utf8.GetString(br.ReadBytes(n));
+    }
+
+    static (string BundleRoot, string BaseRoot, ContainerEntry[] Entries) ReadManifest(string path)
+    {
+        using var fs = File.OpenRead(path);
+        using var br = new BinaryReader(fs);
+        var magic = br.ReadBytes(4);
+        Require(magic.Length == 4 && magic[0] == (byte)'T' && magic[1] == (byte)'E'
+            && magic[2] == (byte)'X' && magic[3] == (byte)'M');
+        string bundleRoot = ReadLenString(br);
+        string baseRoot = ReadLenString(br);
+        int count = br.ReadInt32();
+        Require(count >= 0 && count <= 200000);
+        var entries = new ContainerEntry[count];
+        for (int i = 0; i < count; i++)
+        {
+            byte domain = br.ReadByte();
+            bool isBundle = br.ReadByte() != 0;
+            string relPath = ReadLenString(br);
+            int expectedCount = br.ReadInt32();
+            Require(domain <= 3 && expectedCount >= 0 && expectedCount <= 100000);
+            var expected = new ExpectedTex[expectedCount];
+            for (int j = 0; j < expectedCount; j++)
+            {
+                long pid = br.ReadInt64();
+                int w = br.ReadInt32();
+                int h = br.ReadInt32();
+                int fmt = br.ReadInt32();
+                expected[j] = new(pid, w, h, fmt);
+            }
+            entries[i] = new(domain, isBundle, relPath, expected);
+        }
+        Require(fs.Position == fs.Length);
+        return (bundleRoot, baseRoot, entries);
+    }
+
+    static void AddFormat(Dictionary<int, int> map, int fmt, int delta = 1)
+    {
+        map.TryGetValue(fmt, out int cur);
+        map[fmt] = cur + delta;
+    }
+
+    static ContainerResult ProcessContainer(ContainerEntry entry, string bundleRoot, string baseRoot)
+    {
+        string fullPath = Path.Combine(entry.IsBundle ? bundleRoot : baseRoot, entry.RelPath);
+        var actual = entry.IsBundle
+            ? UnityFsTexReader.ReadBundle(fullPath)
+            : UnityFsTexReader.ReadBaseFile(fullPath, baseRoot);
+
+        var res = new ContainerResult { Domain = entry.Domain };
+        var exp = entry.Expected;
+        if (actual.Count != exp.Length)
+        {
+            res.ParityMismatches += Math.Abs(actual.Count - exp.Length);
+        }
+        var expMap = new Dictionary<long, ExpectedTex>(exp.Length);
+        foreach (var e in exp)
+            expMap[e.PathId] = e;
+
+        foreach (var tex in actual)
+        {
+            res.Total++;
+            AddFormat(res.FormatCounts, tex.Format);
+            if (!expMap.TryGetValue(tex.PathId, out var e)
+                || e.Width != tex.Width || e.Height != tex.Height || e.Format != tex.Format)
+            {
+                res.ParityMismatches++;
+            }
+
+            if (tex.IsEmpty)
+            {
+                res.EmptyTextures++;
+                continue;
+            }
+
+            if (tex.Format == 29)
+            {
+                var crn = TextureCodec.ValidateCrunch(tex.Data.Span, tex.Width, tex.Height);
+                res.CrunchedValidated++;
+                if (crn.HeaderCrcOk) res.CrnHeaderCrcOk++; else res.CrnHeaderCrcBad++;
+                if (crn.DataCrcOk) res.CrnDataCrcOk++; else res.CrnDataCrcBad++;
+            }
+            else
+            {
+                int byteLen = checked(tex.Width * tex.Height * 4);
+                byte[] rented = ArrayPool<byte>.Shared.Rent(byteLen);
+                try
+                {
+                    var dst = rented.AsSpan(0, byteLen);
+                    TextureCodec.DecodeMip0(tex.Width, tex.Height, tex.Format, tex.Data.Span, dst);
+                    var digest = new RollingDigest();
+                    digest.Append(dst);
+                    res.RgbaDigests.Add(digest.FinishBytes());
+                    res.UncrunchedDecoded++;
+                    res.TotalPixelsDecoded += (long)tex.Width * tex.Height;
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+            }
+        }
+        return res;
+    }
+
+    static int RunManifest(string manifestPath)
+    {
+        var (bundleRoot, baseRoot, entries) = ReadManifest(manifestPath);
+        var results = new ContainerResult[entries.Length];
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount) };
+        Parallel.For(0, entries.Length, options, i => {
+            results[i] = ProcessContainer(entries[i], bundleRoot, baseRoot);
+        });
+
+        var master = new RollingDigest();
+        var domainTextures = new int[4];
+        var domainContainers = new int[4];
+        var domainEmpty = new int[4];
+        var formatCounts = new Dictionary<int, int>();
+        int total = 0, uncrunched = 0, crunched = 0, empty = 0;
+        int crnHdrOk = 0, crnHdrBad = 0, crnDataOk = 0, crnDataBad = 0;
+        int parityMismatches = 0;
+        long totalPixels = 0;
+
+        for (int i = 0; i < results.Length; i++)
+        {
+            var r = results[i];
+            domainContainers[r.Domain]++;
+            domainTextures[r.Domain] += r.Total;
+            domainEmpty[r.Domain] += r.EmptyTextures;
+            total += r.Total;
+            uncrunched += r.UncrunchedDecoded;
+            crunched += r.CrunchedValidated;
+            empty += r.EmptyTextures;
+            crnHdrOk += r.CrnHeaderCrcOk;
+            crnHdrBad += r.CrnHeaderCrcBad;
+            crnDataOk += r.CrnDataCrcOk;
+            crnDataBad += r.CrnDataCrcBad;
+            parityMismatches += r.ParityMismatches;
+            totalPixels += r.TotalPixelsDecoded;
+            foreach (var (fmt, count) in r.FormatCounts)
+                AddFormat(formatCounts, fmt, count);
+            foreach (var d in r.RgbaDigests)
+                master.Append(d);
+        }
+
+        var fmtDict = new SortedDictionary<string, int>(StringComparer.Ordinal);
+        foreach (var (fmt, count) in formatCounts)
+            fmtDict[fmt.ToString()] = count;
+
+        var report = new {
+            total_containers = entries.Length,
+            total_textures = total,
+            uncrunched_decoded = uncrunched,
+            crunched_validated = crunched,
+            empty_textures = empty,
+            total_pixels_decoded = totalPixels,
+            crn_header_crc_ok = crnHdrOk,
+            crn_header_crc_bad = crnHdrBad,
+            crn_data_crc_ok = crnDataOk,
+            crn_data_crc_bad = crnDataBad,
+            parity_mismatches = parityMismatches,
+            rgba_digest = master.FinishHex(),
+            domains = new {
+                images = new { containers = domainContainers[0], textures = domainTextures[0], empty = domainEmpty[0] },
+                atlas = new { containers = domainContainers[1], textures = domainTextures[1], empty = domainEmpty[1] },
+                static_assets = new { containers = domainContainers[2], textures = domainTextures[2], empty = domainEmpty[2] },
+                base_assets = new { containers = domainContainers[3], textures = domainTextures[3], empty = domainEmpty[3] }
+            },
+            formats = fmtDict,
+            errors = Array.Empty<string>()
+        };
+        Console.WriteLine(JsonSerializer.Serialize(report));
+        return 0;
+    }
+
+    static int RunDecodeOne(string filePath, long pathId)
+    {
+        bool isBundle;
+        using (var probe = File.OpenRead(filePath))
+        {
+            Span<byte> hdr = stackalloc byte[8];
+            int n = probe.Read(hdr);
+            isBundle = n == 8 && hdr[0] == (byte)'U' && hdr[1] == (byte)'n' && hdr[2] == (byte)'i'
+                && hdr[3] == (byte)'t' && hdr[4] == (byte)'y' && hdr[5] == (byte)'F'
+                && hdr[6] == (byte)'S' && hdr[7] == 0;
+        }
+        var list = isBundle
+            ? UnityFsTexReader.ReadBundle(filePath)
+            : UnityFsTexReader.ReadBaseFile(filePath, Path.GetDirectoryName(Path.GetFullPath(filePath)) ?? ".");
+        Texture2DRecord found = null;
+        foreach (var item in list)
+        {
+            if (item.PathId == pathId) { found = item; break; }
+        }
+        Require(found != null);
+
+        if (found.IsEmpty)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new {
+                width = found.Width,
+                height = found.Height,
+                format = found.Format,
+                empty = true,
+                rgba_digest = "",
+                samples = Array.Empty<int[]>()
+            }));
+            return 0;
+        }
+
+        if (found.Format == 29)
+        {
+            var crn = TextureCodec.ValidateCrunch(found.Data.Span, found.Width, found.Height);
+            Console.WriteLine(JsonSerializer.Serialize(new {
+                width = found.Width,
+                height = found.Height,
+                format = found.Format,
+                empty = false,
+                crn_header_crc_ok = crn.HeaderCrcOk,
+                crn_data_crc_ok = crn.DataCrcOk,
+                crn_levels = crn.Levels,
+                crn_faces = crn.Faces,
+                crn_fmt = crn.CrnFmt
+            }));
+            return 0;
+        }
+
+        int byteLen = checked(found.Width * found.Height * 4);
+        var rgba = new byte[byteLen];
+        TextureCodec.DecodeMip0(found.Width, found.Height, found.Format, found.Data.Span, rgba);
+        var digest = new RollingDigest();
+        digest.Append(rgba);
+
+        int[] Sample(int x, int y)
+        {
+            int p = (y * found.Width + x) * 4;
+            return new[] { (int)rgba[p], rgba[p + 1], rgba[p + 2], rgba[p + 3] };
+        }
+        int w = found.Width, h = found.Height;
+        var samples = new[] {
+            Sample(0, 0),
+            Sample(w - 1, 0),
+            Sample(0, h - 1),
+            Sample(w / 2, h / 2)
+        };
+        Console.WriteLine(JsonSerializer.Serialize(new {
+            width = w,
+            height = h,
+            format = found.Format,
+            empty = false,
+            rgba_digest = digest.FinishHex(),
+            samples
+        }));
+        return 0;
+    }
+
+    static int RunTestCodec()
+    {
+        using var ms = new MemoryStream();
+        Console.OpenStandardInput().CopyTo(ms);
+        var buf = ms.GetBuffer().AsSpan(0, (int)ms.Length);
+        Require(buf.Length >= 13);
+        byte mode = buf[0];
+        int width = BinaryPrimitives.ReadInt32LittleEndian(buf[1..5]);
+        int height = BinaryPrimitives.ReadInt32LittleEndian(buf[5..9]);
+        int format = BinaryPrimitives.ReadInt32LittleEndian(buf[9..13]);
+        var payload = buf[13..];
+        if (mode == 0)
+        {
+            var dst = new byte[checked(width * height * 4)];
+            TextureCodec.DecodeMip0(width, height, format, payload, dst);
+            var digest = new RollingDigest();
+            digest.Append(dst);
+            Console.WriteLine(JsonSerializer.Serialize(new {
+                rgba_digest = digest.FinishHex(),
+                rgba_b64 = Convert.ToBase64String(dst)
+            }));
+            return 0;
+        }
+        if (mode == 1)
+        {
+            var crn = TextureCodec.ValidateCrunch(payload, width, height);
+            Console.WriteLine(JsonSerializer.Serialize(new {
+                header_crc_ok = crn.HeaderCrcOk,
+                data_crc_ok = crn.DataCrcOk,
+                levels = crn.Levels,
+                faces = crn.Faces,
+                crn_fmt = crn.CrnFmt
+            }));
+            return 0;
+        }
+        throw new InvalidDataException("Unknown test mode");
+    }
+
+    static int Main(string[] args)
+    {
+        try
+        {
+            if (args.Length == 1 && args[0] == "--test-codec")
+                return RunTestCodec();
+            if (args.Length == 3 && args[0] == "--decode-one")
+                return RunDecodeOne(args[1], long.Parse(args[2]));
+            if (args.Length == 1)
+                return RunManifest(args[0]);
+            Console.Error.WriteLine("Usage: TextureCodecRuntime <manifest> | --decode-one <path> <path_id> | --test-codec");
+            return 2;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex.GetType().Name + ": " + ex.Message);
+            return 1;
+        }
+    }
+}

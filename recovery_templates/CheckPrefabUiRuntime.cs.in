@@ -1,0 +1,318 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using static Recovered.PrefabUi.PrefabUiEngine;
+
+namespace Recovered.PrefabUi;
+
+public sealed class PrefabUiArchive
+{
+    public const uint Magic = 0x31495550;
+    public const uint Version = 1;
+    public const int HeaderSize = 12;
+    public static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+
+    readonly BinaryReader input;
+    readonly BinaryWriter output;
+
+    PrefabUiArchive(BinaryReader reader) { input = reader; }
+    PrefabUiArchive(BinaryWriter writer) { output = writer; }
+
+    public static int ReadHeader(BinaryReader reader)
+    {
+        uint magic = reader.ReadUInt32();
+        uint version = reader.ReadUInt32();
+        Require(magic == Magic && version == Version);
+        int count = reader.ReadInt32();
+        Require(count > 0 && count <= 100000);
+        return count;
+    }
+
+    public static void WriteHeader(BinaryWriter writer, int count)
+    {
+        writer.Write(Magic);
+        writer.Write(Version);
+        writer.Write(count);
+    }
+
+    public static byte[] ReadExact(BinaryReader reader, int length)
+    {
+        byte[] bytes = reader.ReadBytes(length);
+        Require(bytes.Length == length);
+        return bytes;
+    }
+
+    void Field(ref int n)
+    {
+        if (input != null) n = input.ReadInt32(); else output.Write(n);
+    }
+
+    void Field(ref long n)
+    {
+        if (input != null) n = input.ReadInt64(); else output.Write(n);
+    }
+
+    void Field(ref byte n)
+    {
+        if (input != null) n = input.ReadByte(); else output.Write(n);
+    }
+
+    void Field(ref bool value)
+    {
+        byte b = (byte)(value ? 1 : 0);
+        Field(ref b);
+        Require(b < 2);
+        value = b == 1;
+    }
+
+    void Field(ref double n)
+    {
+        if (input != null) n = input.ReadDouble(); else output.Write(n);
+        Require(double.IsFinite(n));
+    }
+
+    void Field(ref string value)
+    {
+        if (input != null)
+        {
+            int size = input.ReadInt32();
+            Require(size >= 0 && size <= 65536 && size <= input.BaseStream.Length - input.BaseStream.Position);
+            value = size == 0 ? "" : Utf8.GetString(ReadExact(input, size));
+        }
+        else
+        {
+            var bytes = Utf8.GetBytes(value ?? "");
+            output.Write(bytes.Length);
+            output.Write(bytes);
+        }
+    }
+
+    void Rows<T>(List<T> rows, int limit, Action<T> visit) where T : new()
+    {
+        int count = rows.Count;
+        Field(ref count);
+        Require(count >= 0 && count <= limit);
+        if (input != null && count > 0) rows.Capacity = count;
+        for (int i = 0; i < count; i++)
+        {
+            if (input != null) rows.Add(new T());
+            visit(rows[i]);
+        }
+    }
+
+    void ObjectRow(PrefabObject n)
+    {
+        Field(ref n.Id);
+        Field(ref n.TransformId);
+        Field(ref n.ActiveSelf);
+        Field(ref n.ComponentCount);
+        Field(ref n.MbCount);
+    }
+
+    void TransformRow(PrefabTransform t)
+    {
+        Field(ref t.Id);
+        Field(ref t.Owner);
+        Field(ref t.ParentId);
+        Field(ref t.IsRect);
+        Field(ref t.SiblingIndex);
+        Field(ref t.ChildCount);
+        Field(ref t.Depth);
+    }
+
+    void UiRow(PrefabUiNode u)
+    {
+        Field(ref u.Id);
+        Field(ref u.Owner);
+        byte kind = (byte)u.Kind;
+        Field(ref kind);
+        u.Kind = (PrefabUiKind)kind;
+        switch (u.Kind)
+        {
+            case PrefabUiKind.Canvas:
+                Field(ref u.RenderMode);
+                Field(ref u.Order);
+                Require(u.RenderMode is >= 0 and <= 2);
+                break;
+            case PrefabUiKind.CanvasGroup:
+                Field(ref u.Alpha);
+                Field(ref u.Interactable);
+                Field(ref u.BlocksRaycasts);
+                break;
+            case PrefabUiKind.Animator:
+                Field(ref u.ControllerFile);
+                Field(ref u.ControllerPath);
+                break;
+            default:
+                throw new InvalidDataException();
+        }
+    }
+
+    void MonoBehaviourRow(PrefabMonoBehaviour mb)
+    {
+        Field(ref mb.Id);
+        Field(ref mb.GameObjectId);
+        Field(ref mb.Enabled);
+        Field(ref mb.ClassName);
+    }
+
+    void EventRow(PrefabEventCall e)
+    {
+        Field(ref e.SourceId);
+        Field(ref e.FileId);
+        Field(ref e.TargetId);
+        Field(ref e.SourceClass);
+        Field(ref e.EventField);
+        Field(ref e.TargetClass);
+        Field(ref e.Method);
+    }
+
+    void VisitBundle(PrefabBundle b)
+    {
+        Field(ref b.Index);
+        Field(ref b.ExpectedRoots);
+        Field(ref b.ExpectedMaxDepth);
+        Field(ref b.BundleRedacted);
+        Field(ref b.BundleName);
+        Rows(b.Objects, 250000, ObjectRow);
+        Rows(b.Transforms, b.Objects.Count, TransformRow);
+        Require(b.Transforms.Count == b.Objects.Count);
+        Rows(b.UiNodes, 250000, UiRow);
+        Rows(b.MonoBehaviours, 250000, MonoBehaviourRow);
+        Rows(b.Events, 250000, EventRow);
+    }
+
+    public static PrefabBundle ReadBundle(byte[] raw)
+    {
+        using var slice = new MemoryStream(raw, false);
+        using var reader = new BinaryReader(slice, Utf8, true);
+        var bundle = new PrefabBundle();
+        new PrefabUiArchive(reader).VisitBundle(bundle);
+        Require(slice.Position == slice.Length);
+        return bundle;
+    }
+
+    public static void WriteBundle(MemoryStream target, PrefabBundle bundle)
+    {
+        target.SetLength(0);
+        target.Position = 0;
+        using var writer = new BinaryWriter(target, Utf8, true);
+        new PrefabUiArchive(writer).VisitBundle(bundle);
+        writer.Flush();
+    }
+}
+
+static class CheckPrefabUiRuntime
+{
+    static int Main(string[] args)
+    {
+        try
+        {
+            int inspectIndex = -1;
+            if (args.Length == 3 && args[1] == "--inspect")
+            {
+                Require(int.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out inspectIndex));
+            }
+            else
+            {
+                Require(args.Length == 1);
+            }
+
+            using var stream = new FileStream(args[0], FileMode.Open, FileAccess.Read, FileShare.Read);
+            Require(stream.Length >= PrefabUiArchive.HeaderSize);
+            using var reader = new BinaryReader(stream, PrefabUiArchive.Utf8, true);
+
+            byte[] headerBytes = PrefabUiArchive.ReadExact(reader, PrefabUiArchive.HeaderSize);
+            int bundleCount;
+            using (var hs = new MemoryStream(headerBytes, false))
+            using (var hr = new BinaryReader(hs, PrefabUiArchive.Utf8, true))
+            {
+                bundleCount = PrefabUiArchive.ReadHeader(hr);
+            }
+            Require(inspectIndex < bundleCount);
+
+            using var buffer = new MemoryStream(65536);
+            using (var hw = new BinaryWriter(buffer, PrefabUiArchive.Utf8, true))
+            {
+                PrefabUiArchive.WriteHeader(hw, bundleCount);
+                hw.Flush();
+            }
+            Require(buffer.Length == headerBytes.Length
+                    && headerBytes.AsSpan().SequenceEqual(buffer.GetBuffer().AsSpan(0, headerBytes.Length)));
+
+            var metrics = new PrefabUiMetrics { roundtrip_bytes = headerBytes.Length };
+            object inspected = null;
+
+            for (int expectedIndex = 0; expectedIndex < bundleCount; expectedIndex++)
+            {
+                byte[] lenBytes = PrefabUiArchive.ReadExact(reader, sizeof(int));
+                int sliceLength = BitConverter.ToInt32(lenBytes, 0);
+                Require(sliceLength >= 17 && sliceLength <= (64 << 20)
+                        && sliceLength <= stream.Length - stream.Position);
+                byte[] raw = PrefabUiArchive.ReadExact(reader, sliceLength);
+
+                var bundle = PrefabUiArchive.ReadBundle(raw);
+                Require(bundle.Index == expectedIndex);
+                bundle.Evaluate(metrics);
+
+                PrefabUiArchive.WriteBundle(buffer, bundle);
+                Require(buffer.Length == raw.Length
+                        && raw.AsSpan().SequenceEqual(buffer.GetBuffer().AsSpan(0, raw.Length)));
+                metrics.roundtrip_bytes += sizeof(int) + raw.Length;
+
+                if (expectedIndex == inspectIndex)
+                {
+                    inspected = BuildInspection(bundle);
+                }
+            }
+
+            Require(stream.Position == stream.Length && metrics.roundtrip_bytes == stream.Length);
+            metrics.Check(bundleCount);
+
+            object payload = inspectIndex >= 0
+                ? new { report = metrics, bundle = inspected }
+                : metrics;
+            Console.WriteLine(JsonSerializer.Serialize(payload, new JsonSerializerOptions { IncludeFields = true }));
+            return 0;
+        }
+        catch (Exception)
+        {
+            Console.Error.WriteLine("Invalid prefab UI archive");
+            return 2;
+        }
+    }
+
+    static object BuildInspection(PrefabBundle bundle) => new
+    {
+        index = bundle.Index,
+        bundle_name = bundle.BundleName,
+        bundle_redacted = bundle.BundleRedacted,
+        roots = bundle.ExpectedRoots,
+        max_depth = bundle.ExpectedMaxDepth,
+        nodes = bundle.Objects.Select(o => new
+        {
+            o.Id,
+            o.TransformId,
+            o.ActiveSelf,
+            o.ActiveInHierarchy,
+            o.EffectiveAlpha,
+            o.EffectiveInteractable,
+            o.EffectiveBlocksRaycasts,
+            o.HasCanvas,
+            o.SortingOrder,
+            o.Reachable
+        }).ToArray(),
+        events = bundle.Events.Select(e => new
+        {
+            e.SourceId,
+            e.FileId,
+            e.TargetId,
+            e.SourceClass,
+            e.EventField,
+            e.TargetClass,
+            e.Method,
+            target_kind = e.TargetKind.ToString(),
+            e.Reachable
+        }).ToArray()
+    };
+}
