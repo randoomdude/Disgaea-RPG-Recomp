@@ -1,0 +1,309 @@
+using System.Text;
+using System.Text.Json;
+using static Recovered.TypeSystem.Runtime;
+
+namespace Recovered.TypeSystem;
+
+public sealed class Archive
+{
+    static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+    readonly BinaryReader input;
+    readonly BinaryWriter output;
+
+    Archive(BinaryReader reader) { input = reader; }
+    Archive(BinaryWriter writer) { output = writer; }
+
+    void Field(ref int n)
+    {
+        if (input != null) n = input.ReadInt32(); else output.Write(n);
+    }
+
+    void Field(ref byte n)
+    {
+        if (input != null) n = input.ReadByte(); else output.Write(n);
+    }
+
+    void Field(ref bool value)
+    {
+        byte b = (byte)(value ? 1 : 0);
+        Field(ref b);
+        Require(b < 2);
+        value = b == 1;
+    }
+
+    void Field(ref string value)
+    {
+        if (input != null)
+        {
+            int size = input.ReadInt32();
+            Require(size >= 0 && size <= 65536 && size <= input.BaseStream.Length - input.BaseStream.Position);
+            value = size == 0 ? "" : Utf8.GetString(input.ReadBytes(size));
+        }
+        else
+        {
+            var bytes = Utf8.GetBytes(value);
+            output.Write(bytes.Length);
+            output.Write(bytes);
+        }
+    }
+
+    void Rows<T>(List<T> rows, int limit, Action<T> visit) where T : new()
+    {
+        int count = rows.Count;
+        Field(ref count);
+        Require(count >= 0 && count <= limit);
+        for (int i = 0; i < count; i++)
+        {
+            if (input != null) rows.Add(new T());
+            visit(rows[i]);
+        }
+    }
+
+    void TypeRow(TypeNode t)
+    {
+        Field(ref t.Owner); Field(ref t.ParentRef); Field(ref t.ParentId);
+    }
+
+    void MethodRow(MethodInfo m)
+    {
+        Field(ref m.MethodId); Field(ref m.Owner); Field(ref m.MetadataId);
+        Field(ref m.Flags); Field(ref m.ImplFlags); Field(ref m.Slot); Field(ref m.Arity);
+    }
+
+    void RefRow(MethodRef r)
+    {
+        Field(ref r.MethodId); Field(ref r.Owner); Field(ref r.MetadataId);
+        Field(ref r.Flags); Field(ref r.Arity);
+    }
+
+    void DispatchRow(DispatchSlot d)
+    {
+        Field(ref d.Owner); Field(ref d.Slot);
+        byte kind = (byte)d.Kind;
+        Field(ref kind);
+        Require(kind <= 2);
+        d.Kind = (SlotKind)kind;
+        Field(ref d.TargetMethod); Field(ref d.MethodSpec);
+    }
+
+    void ContractRow(ContractBinding c)
+    {
+        Field(ref c.Owner); Field(ref c.Declaration); Field(ref c.Slot);
+    }
+
+    void OverrideRow(OverrideLink o)
+    {
+        Field(ref o.MethodId); Field(ref o.BaseMethod); Field(ref o.Depth);
+    }
+
+    void UnresolvedOverrideRow(UnresolvedOverride u)
+    {
+        Field(ref u.MethodId); Field(ref u.BoundaryOwner);
+        Field(ref u.ParentRef); Field(ref u.ResolvedDepth);
+    }
+
+    void CandidateRow(OverrideCandidate c)
+    {
+        Field(ref c.MethodId); Field(ref c.CandidateMethod); Field(ref c.CandidateOwner);
+    }
+
+    void AccessorRow(AccessorLink a)
+    {
+        Field(ref a.Owner); Field(ref a.MemberId);
+        byte role = (byte)a.Role;
+        Field(ref role);
+        Require(role <= 3);
+        a.Role = (AccessorRole)role;
+        Field(ref a.MethodId);
+    }
+
+    void GenericOwnerRow(GenericOwner g)
+    {
+        Field(ref g.ContainerId); Field(ref g.Owner);
+        Field(ref g.IsMethod); Field(ref g.ParamCount);
+    }
+
+    void GenericParamRow(GenericParam p)
+    {
+        Field(ref p.ParamId); Field(ref p.ContainerId);
+        Field(ref p.Position); Field(ref p.Flags);
+    }
+
+    void GenericConstraintRow(GenericConstraint c)
+    {
+        Field(ref c.ParamId); Field(ref c.Position);
+        Field(ref c.TypeRef); Field(ref c.TypeId);
+    }
+
+    void AttrRow(AttrInstance a)
+    {
+        Field(ref a.InstanceId); Field(ref a.RangeIdx);
+        Field(ref a.TargetKind); Field(ref a.TargetId);
+        Field(ref a.OwnerTypeId); Field(ref a.AttrCtorId); Field(ref a.AttrTypeId);
+        Field(ref a.ArgCount); Field(ref a.FieldCount); Field(ref a.PropCount);
+        Field(ref a.RedactedArgs);
+    }
+
+    void StateMachineRow(StateMachineLink s)
+    {
+        Field(ref s.MethodId); Field(ref s.OwnerTypeId);
+        byte kind = (byte)s.Kind;
+        Field(ref kind);
+        Require(kind <= 1);
+        s.Kind = (StateMachineKind)kind;
+        Field(ref s.StateMachineTypeRef); Field(ref s.StateMachineTypeId);
+        Field(ref s.OwnerName); Field(ref s.MethodName); Field(ref s.StateMachineName);
+    }
+
+    void RequireCompRow(RequireCompLink r)
+    {
+        Field(ref r.OwnerTypeId); Field(ref r.Ordinal);
+        Field(ref r.RequiredTypeRef); Field(ref r.RequiredTypeId);
+        Field(ref r.RequiredTypeName);
+    }
+
+    void SerializeFieldRow(SerializeFieldLink f)
+    {
+        Field(ref f.FieldId); Field(ref f.OwnerTypeId); Field(ref f.Flags);
+        Field(ref f.OwnerName); Field(ref f.FieldName);
+    }
+
+    void CustomApiRow(CustomApiLink c)
+    {
+        Field(ref c.PropertyId); Field(ref c.OwnerTypeId);
+        Field(ref c.HasToSnake); Field(ref c.HasRequire);
+        Field(ref c.OwnerName); Field(ref c.PropertyName);
+    }
+
+    void AssemblyRow(AssemblyRecord a)
+    {
+        Field(ref a.AssemblyId); Field(ref a.ImageId);
+        Field(ref a.RefStart); Field(ref a.RefCount);
+        Field(ref a.NameRedacted); Field(ref a.Name);
+    }
+
+    void AssemblyRefRow(AssemblyRefRecord r)
+    {
+        Field(ref r.AssemblyId); Field(ref r.Position); Field(ref r.TargetAssemblyId);
+    }
+
+    void IndirectRangeRow(IndirectCallRange r)
+    {
+        Field(ref r.RangeId); Field(ref r.StartIdx);
+        Field(ref r.ParamCount); Field(ref r.ResolvedCount);
+    }
+
+    void IndirectParamRow(IndirectCallParam p)
+    {
+        Field(ref p.RangeId); Field(ref p.Position);
+        Field(ref p.TypeRef); Field(ref p.TypeId);
+    }
+
+    void FieldRefRow(FieldRefRecord f)
+    {
+        Field(ref f.FieldRefId); Field(ref f.TypeRef); Field(ref f.TypeId);
+        Field(ref f.FieldLocalIndex); Field(ref f.FieldId);
+    }
+
+    void FieldSizeRow(FieldMarshaledSize f)
+    {
+        Field(ref f.Ordinal); Field(ref f.FieldId);
+        Field(ref f.TypeRef); Field(ref f.TypeId); Field(ref f.MarshaledSize);
+    }
+
+    void CategoryRow(MethodCategory c)
+    {
+        Field(ref c.Category); Field(ref c.MethodCount);
+    }
+
+    void Visit(Runtime model)
+    {
+        int magic = 0x31525354;
+        Field(ref magic);
+        Require(magic == 0x31525354);
+        Field(ref model.VerifiedNativeBodies);
+        Rows(model.Types, 50000, TypeRow);
+        Require(model.Types.Count > 0);
+        Rows(model.Methods, 200000, MethodRow);
+        Rows(model.References, 100000, RefRow);
+        Rows(model.Dispatch, 200000, DispatchRow);
+        Rows(model.Contracts, 100000, ContractRow);
+        Rows(model.Overrides, 50000, OverrideRow);
+        Rows(model.UnresolvedOverrides, 20000, UnresolvedOverrideRow);
+        Rows(model.OverrideCandidates, 20000, CandidateRow);
+        Rows(model.Accessors, 100000, AccessorRow);
+        Rows(model.GenericOwners, 20000, GenericOwnerRow);
+        Rows(model.GenericParams, 20000, GenericParamRow);
+        Rows(model.GenericConstraints, 20000, GenericConstraintRow);
+        Rows(model.Attributes, 200000, AttrRow);
+        Rows(model.StateMachines, 20000, StateMachineRow);
+        Rows(model.RequireComponents, 10000, RequireCompRow);
+        Rows(model.SerializeFields, 100000, SerializeFieldRow);
+        Rows(model.CustomApiAnnotations, 10000, CustomApiRow);
+        Rows(model.Assemblies, 1024, AssemblyRow);
+        Rows(model.AssemblyRefs, 10000, AssemblyRefRow);
+        Rows(model.IndirectCallRanges, 50000, IndirectRangeRow);
+        Rows(model.IndirectCallParams, 100000, IndirectParamRow);
+        Rows(model.FieldRefs, 50000, FieldRefRow);
+        Rows(model.FieldMarshaledSizes, 50000, FieldSizeRow);
+        Rows(model.MethodCategories, 128, CategoryRow);
+    }
+
+    public static Runtime Read(Stream stream)
+    {
+        using var reader = new BinaryReader(stream, Utf8, true);
+        var model = new Runtime();
+        new Archive(reader).Visit(model);
+        Require(stream.Position == stream.Length);
+        return model;
+    }
+
+    public static void Write(Stream stream, Runtime model)
+    {
+        using var writer = new BinaryWriter(stream, Utf8, true);
+        new Archive(writer).Visit(model);
+    }
+}
+
+static class CheckTypeSystemRuntime
+{
+    static int Main(string[] args)
+    {
+        try
+        {
+            bool inspectMode = args.Length == 3 && args[1] == "--inspect";
+            Require(args.Length == 1 || inspectMode);
+            int inspectTypeId = 0;
+            if (inspectMode) Require(int.TryParse(args[2], out inspectTypeId));
+            using var stream = File.OpenRead(args[0]);
+            Require(stream.Length is > 0 and <= (128 << 20));
+            var model = Archive.Read(stream);
+            var report = model.Run();
+            using var copy = new MemoryStream((int)stream.Length);
+            Archive.Write(copy, model);
+            Require(copy.Length == stream.Length);
+            stream.Position = 0;
+            var block = new byte[65536];
+            int n;
+            while ((n = stream.Read(block)) > 0)
+            {
+                Require(block.AsSpan(0, n).SequenceEqual(copy.GetBuffer().AsSpan(report.roundtrip_bytes, n)));
+                report.roundtrip_bytes += n;
+            }
+            Require(report.roundtrip_bytes == stream.Length);
+            object result = report;
+            if (inspectMode)
+            {
+                var inspected = model.Inspect(inspectTypeId);
+                result = new { report, inspect = inspected };
+            }
+            Console.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions { IncludeFields = true }));
+            return 0;
+        }
+        catch (Exception)
+        {
+            Console.Error.WriteLine("Invalid type system archive");
+            return 2;
+        }
+    }
+}

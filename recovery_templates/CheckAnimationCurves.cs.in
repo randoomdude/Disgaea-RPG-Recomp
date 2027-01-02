@@ -1,0 +1,256 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using static Recovered.Animation.Runtime;
+
+namespace Recovered.Animation;
+
+public sealed class Archive
+{
+    static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+    readonly BinaryReader input;
+    readonly BinaryWriter output;
+
+    Archive(BinaryReader reader) { input = reader; }
+    Archive(BinaryWriter writer) { output = writer; }
+
+    void Field(ref int n)
+    {
+        if (input != null) n = input.ReadInt32(); else output.Write(n);
+    }
+
+    void Field(ref uint n)
+    {
+        if (input != null) n = input.ReadUInt32(); else output.Write(n);
+    }
+
+    void Field(ref long n)
+    {
+        if (input != null) n = input.ReadInt64(); else output.Write(n);
+    }
+
+    void Field(ref byte n)
+    {
+        if (input != null) n = input.ReadByte(); else output.Write(n);
+    }
+
+    void Field(ref bool value)
+    {
+        byte b = (byte)(value ? 1 : 0);
+        Field(ref b);
+        Require(b < 2);
+        value = b == 1;
+    }
+
+    void Field(ref float n)
+    {
+        if (input != null) n = input.ReadSingle(); else output.Write(n);
+        Require(float.IsFinite(n));
+    }
+
+    void FrameTime(ref float n)
+    {
+        if (input != null) n = input.ReadSingle(); else output.Write(n);
+        Require(float.IsFinite(n) || float.IsPositiveInfinity(n));
+    }
+
+    void Field(ref string value)
+    {
+        if (input != null)
+        {
+            int size = input.ReadInt32();
+            Require(size >= 0 && size <= 65536 && size <= input.BaseStream.Length - input.BaseStream.Position);
+            value = size == 0 ? "" : Utf8.GetString(input.ReadBytes(size));
+        }
+        else
+        {
+            var bytes = Utf8.GetBytes(value);
+            output.Write(bytes.Length);
+            output.Write(bytes);
+        }
+    }
+
+    void Rows<T>(List<T> rows, int limit, Action<T> visit) where T : new()
+    {
+        int count = rows.Count;
+        Field(ref count);
+        Require(count >= 0 && count <= limit);
+        for (int i = 0; i < count; i++)
+        {
+            if (input != null) rows.Add(new T());
+            visit(rows[i]);
+        }
+    }
+
+    void FloatList(List<float> values, int limit)
+    {
+        int count = values.Count;
+        Field(ref count);
+        Require(count >= 0 && count <= limit);
+        if (input != null)
+        {
+            values.Capacity = count;
+            for (int i = 0; i < count; i++)
+            {
+                float v = 0f;
+                Field(ref v);
+                values.Add(v);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < count; i++)
+            {
+                float v = values[i];
+                Field(ref v);
+            }
+        }
+    }
+
+    void BindingRow(CurveBinding b)
+    {
+        Field(ref b.PathTag);
+        Field(ref b.Attribute);
+        Field(ref b.TypeId);
+        Field(ref b.CustomType);
+        Field(ref b.IsPptrCurve);
+        Field(ref b.IsIntCurve);
+        Field(ref b.IsSerializeRefCurve);
+        Field(ref b.ChannelCount);
+        Require(b.ChannelCount is >= 1 and <= 4);
+    }
+
+    void PptrRow(PptrTarget p)
+    {
+        Field(ref p.FileId);
+        Field(ref p.PathId);
+    }
+
+    void EntryRow(StreamedEntry e)
+    {
+        Field(ref e.CurveIndex);
+        Field(ref e.C0);
+        Field(ref e.C1);
+        Field(ref e.C2);
+        Field(ref e.C3);
+    }
+
+    void FrameRow(StreamedFrame f)
+    {
+        FrameTime(ref f.Time);
+        Rows(f.Entries, 100000, EntryRow);
+    }
+
+    void ClipRow(ClipData c)
+    {
+        Field(ref c.ClipId);
+        Field(ref c.Domain);
+        Require(c.Domain <= 2);
+        Field(ref c.ContainerLabel);
+        Field(ref c.ContainerRedacted);
+        Field(ref c.PathId);
+        Field(ref c.Name);
+        Field(ref c.NameRedacted);
+        Field(ref c.Legacy);
+        Field(ref c.SampleRate);
+        Field(ref c.StartTime);
+        Field(ref c.StopTime);
+        Require(c.StopTime >= c.StartTime);
+        Field(ref c.StreamedCurveCount);
+        Require(c.StreamedCurveCount >= 0);
+        Rows(c.Bindings, 20000, BindingRow);
+        Rows(c.PptrMappings, 100000, PptrRow);
+        Rows(c.StreamedFrames, 200000, FrameRow);
+        Field(ref c.DenseBeginTime);
+        Field(ref c.DenseSampleRate);
+        Field(ref c.DenseFrameCount);
+        Field(ref c.DenseCurveCount);
+        Require(c.DenseFrameCount >= 0 && c.DenseCurveCount >= 0);
+        FloatList(c.DenseSamples, 5000000);
+        if (c.DenseCurveCount > 0)
+            Require(c.DenseSamples.Count == c.DenseFrameCount * c.DenseCurveCount);
+        else
+            Require(c.DenseSamples.Count == 0);
+        FloatList(c.ConstValues, 200000);
+    }
+
+    void Visit(Runtime model)
+    {
+        int magic = 0x31564341;
+        Field(ref magic);
+        Require(magic == 0x31564341);
+        Rows(model.Clips, 100000, ClipRow);
+        Require(model.Clips.Count > 0);
+    }
+
+    public static Runtime Read(Stream stream)
+    {
+        using var reader = new BinaryReader(stream, Utf8, true);
+        var model = new Runtime();
+        new Archive(reader).Visit(model);
+        Require(stream.Position == stream.Length);
+        return model;
+    }
+
+    public static void Write(Stream stream, Runtime model)
+    {
+        using var writer = new BinaryWriter(stream, Utf8, true);
+        new Archive(writer).Visit(model);
+    }
+}
+
+static class CheckAnimationCurves
+{
+    static int Main(string[] args)
+    {
+        try
+        {
+            Require(args.Length is 1 or 3 or 4);
+            using var stream = File.OpenRead(args[0]);
+            Require(stream.Length is > 0 and <= (256 << 20));
+            var model = Archive.Read(stream);
+
+            if (args.Length == 4 && args[1] == "--inspect")
+            {
+                int clipId = int.Parse(args[2], CultureInfo.InvariantCulture);
+                float sampleTime = float.Parse(args[3], CultureInfo.InvariantCulture);
+                Require(float.IsFinite(sampleTime));
+                var inspect = model.Inspect(clipId, sampleTime);
+                Console.WriteLine(JsonSerializer.Serialize(inspect, new JsonSerializerOptions { IncludeFields = true }));
+                return 0;
+            }
+
+            string evalOutPath = null;
+            if (args.Length == 3)
+            {
+                Require(args[1] == "--eval-out");
+                evalOutPath = args[2];
+            }
+            else
+            {
+                Require(args.Length == 1);
+            }
+
+            var report = model.Run(evalOutPath);
+            using var copy = new MemoryStream((int)stream.Length);
+            Archive.Write(copy, model);
+            Require(copy.Length == stream.Length);
+            stream.Position = 0;
+            var block = new byte[65536];
+            int n;
+            while ((n = stream.Read(block)) > 0)
+            {
+                Require(block.AsSpan(0, n).SequenceEqual(copy.GetBuffer().AsSpan(report.roundtrip_bytes, n)));
+                report.roundtrip_bytes += n;
+            }
+            Require(report.roundtrip_bytes == stream.Length);
+            Console.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions { IncludeFields = true }));
+            return 0;
+        }
+        catch (Exception)
+        {
+            Console.Error.WriteLine("Invalid animation curve archive");
+            return 2;
+        }
+    }
+}

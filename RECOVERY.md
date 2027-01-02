@@ -192,6 +192,75 @@ dotnet .local/dmm/recovery/gameplay/Gameplay.dll
 
 Pass 11 reached **79.50%** on Track A and **23.90%** on Track C2. Pass 12 reached **80.10%** on Track A (+0.60 percentage points) and **26.83%** on Track C2 (+2.93 percentage points) via `AudioVideoRuntime.dll` v3 (`HcaDecoder.cs` full IMDCT PCM decode across 19,472 waveforms + 6,345 USM audio frames = 4,187,415,374 samples), `UiSceneRuntime.dll` (143 containers, 119,677 solved `RectTransform` layouts, 27,870 evaluated scene/base event edges / 87,314 stored), `AssetCatalogRuntime.dll` (57,040 bundles, 311,125-edge DAG, sprites/textures/fonts/shaders), and `MasterRuntime.dll` (267 tables, 227 FKs, 78 enums, 50 save tables, 2,525 defaults), with verified original native method bodies still at **0 / 82,515 (0%)**. The [audit](progress_and_recomp_audit.md) gives the weights, baseline, changes and remaining blockers.
 
+## Pass 13 dispatch evidence
+
+Run `python -B recover_dispatch.py` after `unity_code.py`, then `python -B check_dispatch.py`.
+The checker validates the pinned Windows snapshot and compares an isolated rebuild byte for byte.
+The local [SQLite index](.local/dmm/recovery/dispatch.sqlite3) contains declaration and slot
+relationships. It does not recover method bodies or change the Pass 12 scores.
+
+- 82,515 methods have 133,569 return and parameter entries. Direct references resolve every
+  position for 71,860 methods. The index also links 23,747 accessors and 22,710 interface contracts.
+- Of 90,108 slots, 88,757 refer directly to methods, 1,060 carry method specifications and 291
+  are empty. The 1,060 slots use 868 distinct specifications. Never interpret those IDs as method IDs.
+- 3,837 overrides link to declarations on resolved ancestor chains. Of 389 unresolved overrides,
+  28 have one candidate, 10 have several and 351 have none under the exact signature comparison.
+  Candidates match slot, name and raw return and parameter references on generic types. This comparison
+  excludes generic methods, sealed classes and layouts wider than the child. It does not substitute type arguments.
+- Three scene-attached engines share a slot 5 OnDestroy signature with method 64176 on type 9331.
+  Their slot 4 specifications are distinct. No direct parent link to SceneEngineBase follows from this.
+  All 513 unresolved parent relationships remain separate from candidate evidence.
+- `generic_evidence` groups 75 differing positions by role and supporting test. Fourteen have
+  YamlDotNet v6.0.0 source comparisons. The separate default-storage match does not establish type identity.
+
+To inspect candidate ambiguity and the unresolved parent references, run this query in the index.
+
+~~~sql
+SELECT u.parent_ref, u.method_id, count(c.candidate_method) AS matches
+FROM unresolved_overrides u LEFT JOIN override_candidates c USING(method_id)
+GROUP BY u.parent_ref, u.method_id ORDER BY matches DESC, u.method_id;
+~~~
+
+Run the focused regression suite with the local scene graph present for scene attachment checks.
+
+~~~powershell
+python -B -m unittest test_dispatch test_parent_contract_evidence test_manager_binding_evidence test_database_dispatch_evidence test_serializer_evidence test_traversal_evidence
+~~~
+
+## Pass 14 native registration, attributes and runtimes
+
+All four Pass 14 tools stay strictly `UnityPy`-free, apply privacy/redaction guards before writing outputs, delete transient binary archives before atomic publishing, and keep verified original native method bodies at **0 / 82,515 (0%)**. The Pass 12 audit scores remain unchanged.
+
+- **Native registration & remaining IL2CPP v31 tables (`recover_native_registration.py`).** Read-only static inspection into [native_registration.sqlite3](.local/dmm/recovery/native_registration.sqlite3) and [native_registration_summary.json](.local/dmm/recovery/native_registration_summary.json) (deterministic SHA-256 verified in isolation): `7` PE sections, `6` data directories, `2` import DLLs, `386` PE exports (`241` `il2cpp_api`, `11` `brotli`, `10` `com_or_zlib`, `3` `system_native`, `121` `other`, `0` target-class exports; `121` exports + `1` assembly name redacted), `10` ELF segments (`4` `PT_LOAD`) / `4` non-empty sections, `10` static anchor checks (Windows `il2cpp_init`/`GameAssembly.pdb` present; Android `libil2cpp.so` present; `Assembly-CSharp.dll`, `mscorlib.dll`, `global-metadata.dat` absent in both), and remaining v31 tables: `66` assemblies / `364` refs (`32` on `Assembly-CSharp`), `2,994` indirect-call ranges (`9,177` params, `7,810` resolved), `838` `field_refs` (`838` resolved), `6,636` `field_marshaled_sizes` (`6,618` resolved), `9,901` nested types, `9,501` type interfaces (`6,760` resolved), `2,046` exported types, and `82,515` method-mapping categories matching `native/audit.json` (`0` verified native bodies).
+- **IL2CPP v31 custom attribute decoder (`recover_attributes.py`).** Exact decoding into [attributes.sqlite3](.local/dmm/recovery/attributes.sqlite3), [attributes_summary.json](.local/dmm/recovery/attributes_summary.json), [state_machines.csv](.local/dmm/recovery/state_machines.csv), and [require_components.csv](.local/dmm/recovery/require_components.csv) (deterministic SHA-256 verified in isolation): `58,990 / 58,990` exact byte-bounded ranges across all `66` images (`0` mismatches, `0` bad constructors, `79,938` total instances) and `41,208 / 41,208` `Assembly-CSharp` tokens resolved (`0` unmatched, `53,039` instances; `3,308` ranges / `3,710` instances excluded, `49,329` retained instances), including `1,571` state machines (`1,501` retained: `1,494` iterator + `7` async; `70` excluded), `29` retained `RequireComponent` edges (`1` excluded), `12,622` retained `SerializeField` rows (`565` excluded), and `17` retained `Common.ToSnake`/`Require` API annotations (`1` excluded). Privacy guards redacted `23` attribute-argument strings, `265` member names, and `1` image name.
+- **Pure C# prefab UI runtime (`recover_prefab_ui_runtime.py`).** Streaming `.NET 6` [PrefabUiRuntime.dll](.local/dmm/recovery/prefab_ui_runtime/PrefabUiRuntime.dll) ([verified.json](.local/dmm/recovery/prefab_ui_runtime/verified.json), [prefab_ui_runtime_summary.json](.local/dmm/recovery/prefab_ui_runtime_summary.json), `222,781,216`-byte round-trip, `0` errors, `0` parity mismatches) verifies all `13,893` prefabs (`2,866,855` GOs, `886,167` `Transform`s, `1,980,688` `RectTransform`s, `13,918` roots, max depth `343`, `161,963` target MBs, `1,195,029` UI nodes: `670,202` `Canvas` [`362,228` root, `307,974` nested, all WorldSpace], `501,524` `CanvasGroup` [`0` non-finite alpha, `501,390` blocking, `587` non-interactable], `0` `Camera`, `23,303` `Animator`), active propagation (`252,406` active in hierarchy + `2,140,867` inactive by ancestor = `2,393,273` `activeSelf`), and all `59,444` prefab persistent event edges (`0` missing senders; `4,214` null, `20` external, `52` unbound local other-component, `55,158` bound local: `48,082` MB + `6,436` `Animator` + `640` `GameObject`; `16,503` reachable, `38,655` inactive or blocked; `5,486` strings redacted). Note: `prefab_graph.sqlite3` does not store `ignore_parent_groups` or `override_sorting`.
+- **Pure C# type-system runtime (`recover_type_system_runtime.py`).** Deterministic `.NET 6` [TypeSystemRuntime.dll](.local/dmm/recovery/type_system_runtime/TypeSystemRuntime.dll) ([verified.json](.local/dmm/recovery/type_system_runtime/verified.json), [type_system_runtime_summary.json](.local/dmm/recovery/type_system_runtime_summary.json), `8,235,795`-byte round-trip, `0` errors, `0` parity mismatches) unifies `dispatch.sqlite3`, `attributes.sqlite3`, and `native_registration.sqlite3`: acyclic inheritance across `12,128` types (`11,405` resolved, `513` unresolved kept separate, `210` absent, max depth `5`), `82,515` methods, `90,108` dispatch slots (`88,757` direct, `1,060` spec kept separate, `291` empty), `22,710` contracts, `3,837` resolved overrides (`3,828` in-graph + `9` external-chain), `389` unresolved overrides (`0` overlap) with `69` candidates across `38` kept separate, `23,747` accessors, `1,033` generic params / `400` constraints, all retained attribute tables (`49,329` instances, `1,501` state machines, `29` `RequireComponent`, `12,622` `SerializeField`, `17` API annotations), and native registration boundary tables (`66` assemblies, `2,994` indirect-call ranges, `838` `field_refs`, `6,636` `field_marshaled_sizes`, `82,515` method-mapping categories, `0` verified native bodies).
+
+Run the Pass 14 verification checker and focused tests with the project virtual environment.
+
+~~~powershell
+$py = '.\.local\venv\Scripts\python.exe'
+& $py -B check_pass14.py
+& $py -B -m unittest test_native_registration test_attributes test_prefab_ui_runtime test_type_system_runtime
+~~~
+
+## Pass 15 missing layouts, bundle attribution, animation curves and texture codec
+
+Pass 15 closes remaining non-excluded serialized layout gaps, attributes the full catalog through dependency provenance tiers, extracts and evaluates `AnimationClip` curves in pure C#, and decodes/validates all `41,107` `Texture2D` objects in memory without extracting pixel files. Original verified native method bodies remain **0 / 82,515 (0%)**, and Pass 12 audit scores remain unchanged.
+
+- **Missing-layout recovery (`recover_missing_layouts.py`).** Exact-byte-consumption recovery into [missing_layouts.sqlite3](.local/dmm/recovery/missing_layouts.sqlite3) and [missing_layouts_summary.json](.local/dmm/recovery/missing_layouts_summary.json) across all `708` non-decoded, non-excluded rows (`566` scene + `142` base; `3` `excluded` base rows untouched): **`403` decoded** (`344` scene, `59` base — `229` stock `UnityEngine.UI` [`94` `CanvasScaler`, `67` `EventSystem`, `67` `StandaloneInputModule`, `1` `Button`], `15` `verified_empty_layout`, `159` `il2cpp_serializefield_synthesized`) and **`305` honestly unresolved** (`122` 0-payload rows awaiting CLR `FieldAttributes` flags absent from `global-metadata.dat`, `71` unresolved base chains, `36` unsupported field types, `23` no `[SerializeField]` found, `19` byte/value validation failures, `17` `unverified hash`, `8` non-`Assembly-CSharp`, `3` excluded/sensitive, `6` other metadata/base-chain limits; `2` class names redacted, `0` string leaks).
+- **Full 57,040-bundle DAG attribution (`recover_bundle_attribution.py`, `UnityPy`-free).** Strict 11-tier provenance index into [bundle_attribution.sqlite3](.local/dmm/recovery/bundle_attribution.sqlite3), [bundle_attribution.csv](.local/dmm/recovery/bundle_attribution.csv), and [bundle_attribution_summary.json](.local/dmm/recovery/bundle_attribution_summary.json) (isolated rebuild SHA-256 verified): `29,918` `direct_master_join`, `5,854` `resource_path_template` (`35,772` cumulative), `3,951` `dep_of_attributed_unique`, `7,709` `dep_of_attributed_same_domain`, `3,769` `dep_of_attributed_shared`, `0` `transitive_dep_of_attributed` (max hop `1`), `921` `depends_on_attributed` (`52,122` through DAG; `234,797` `attribution_edges`), `684` `audio_sheet_indexed`, `1,127` `prefab_script_indexed`, `9` `static_category_asset`, and `3,098` `unattributed_orphan` (`2,693` `images`, `385` `atlas`, `20` `prefabs`; `1,225` bundle paths + `17` subcategory/domain labels redacted).
+- **AnimationClip curve runtime (`recover_animation_curves.py`).** Normalized curve extraction into [animation_curves.sqlite3](.local/dmm/recovery/animation_curves.sqlite3) plus deterministic `.NET 6` [AnimationCurveRuntime.dll](.local/dmm/recovery/animation_curve_runtime/AnimationCurveRuntime.dll) ([verified.json](.local/dmm/recovery/animation_curve_runtime/verified.json), [animation_curves_summary.json](.local/dmm/recovery/animation_curves_summary.json), `1,979,394`-byte round-trip): `924` clips (`918` across `25` base files + `6` across `4` `animations/` bundles + `0` across `70` scenes), `16,679` bindings / `22,153` channels (`924/924` exact match), `10,358` streamed frames / `66,263` keys, `8,046` constant values, `4,978` `PPtr` mappings, `0` dense curves, `66,459` evaluations (`0` non-finite, `1,692/1,692` `PPtrCurve` in bounds via float index in `c3`, `6` `IntCurve` via int32 bits in `c3`), and `0` parity mismatches (`max_abs_diff = 0.0`, `eval_digest = 733f13f5…60bcb`).
+- **Pure C# Texture2D codec & Crunch validator (`recover_texture_runtime.py`, `UnityPy`-free).** Clean-room `.NET 6` [TextureCodecRuntime.dll](.local/dmm/recovery/texture_runtime/TextureCodecRuntime.dll) ([verified.json](.local/dmm/recovery/texture_runtime/verified.json), [texture_runtime_summary.json](.local/dmm/recovery/texture_runtime_summary.json)) reads all `40,034` containers / **`41,107` `Texture2D` objects** across `images` (`34,339`), `atlas` (`6,029`), `static_assets` (`14`, `2` empty `0×0` font placeholders), and `base_assets` (`725`) with `0` parity mismatches and `0` errors: **`12,763` uncrunched textures decoded in memory** (`Alpha8`: `5`, `RGB24`: `1,578`, `RGBA32`: `2,907`, `DXT1`: `8,268`, `DXT5`: `7` → **`7,438,062,934` RGBA pixels**, `rgba_digest = 7d5dc620…1c328`), and **`28,342 / 28,342` `DXT5Crunched` containers validated** (`0` bad header CRC-16, `0` bad data CRC-16). Zero pixel files extracted to disk.
+
+Run the Pass 15 verification checker and focused tests with the project virtual environment.
+
+~~~powershell
+$py = '.\.local\venv\Scripts\python.exe'
+& $py -B check_pass15.py
+& $py -B -m unittest test_missing_layouts test_bundle_attribution test_animation_curves test_texture_runtime
+~~~
+
 ## Reproduce
 
 Use the project virtual environment with UnityPy 1.25.4, the local .NET 6 SDK and the matching DMM installation. First generate the baseline files listed in [the DMM guide](DMM_REVERSE_ENGINEERING.md#8-reproducible-commands--generated-local-artifacts). The asset and media scans read several GB and can take several minutes.
